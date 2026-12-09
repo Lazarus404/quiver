@@ -24,6 +24,10 @@ framer.next();  // null
 - Any other framing is a function, such as jello-packet's `packet.Stun.frameLength` for STUN and TURN ChannelData.
 - `new Framer(frame, max = 1048576)` throws once more than `max` bytes wait, or a frame says it is longer.
 
+## Stream servers
+
+`quiver.Tcp.serveTcp(host, port, service, ?tls, ?handshakeMs)` runs a `quiver.Sockets.Service` over TCP, or TLS when given a `std.net.Tls` server configuration. Each connection gets a process of its own, which runs its TLS handshake within `handshakeMs` (10 s by default), opens a session, and then handles every whole frame of each read before reading again, and messages from other processes as they come. A handler returns `Continue`, `Reply(data)` or `Close`. The returned `Server` has `port()` and `stop()`, which ends every connection.
+
 ## Install
 
 The package is not published yet. Use it from a checkout, through `package_paths` in your project's `jello.json`:

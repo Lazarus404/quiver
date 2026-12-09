@@ -52,7 +52,7 @@ let testTrickle = fn(t: Test) {
   T.equal(t, framer.next(), null);
 };
 
-// A frame and the next one's first bytes in one chunk, the rest in another.
+/// A frame and the next one's first bytes in one chunk, the rest in another.
 let testAcrossChunks = fn(t: Test) {
   let framer = new Framer(lengthPrefixed(1));
   framer.push("\x01a\x03b");
@@ -64,7 +64,7 @@ let testAcrossChunks = fn(t: Test) {
   T.equal(t, framer.next(), null);
 };
 
-// A framer that says 0 until a frame is whole still gets every byte.
+/// A framer that says 0 until a frame is whole still gets every byte.
 let testLateLength = fn(t: Test) {
   let line = fn(buffered: Bytes): I32 {
     let at = buffered.indexOf("\n");

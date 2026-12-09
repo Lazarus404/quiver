@@ -1,0 +1,132 @@
+package quiver;
+
+/** @file
+ * Stream servers: a TCP or TLS service whose every connection runs in a process of its own. */
+
+import std.concurrent.Process as Process;
+import type { Inbox, Process, Scope } from std.concurrent.Process;
+import std.net.Tcp as Tcp;
+import type { Stream } from std.net.Tcp;
+import std.net.Tls as Tls;
+import type { Config } from std.net.Tls;
+import { Framer } from quiver.Framer;
+import type { Service } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+
+/// A running stream service. Stopping it ends its acceptor and every connection it owns.
+export typedef Server = {
+  /// The acceptor, which owns the listener and the connections' scope.
+  let process: Process<I32>;
+  /// The port the listener is bound to.
+  let listeningPort: I32;
+};
+
+export prototype Server {
+  /** Wraps a running acceptor.
+   * @param process  the acceptor
+   * @param listeningPort  the port its listener is bound to */
+  init(process: Process<I32>, listeningPort: I32) {
+    this.process = process;
+    this.listeningPort = listeningPort;
+  };
+
+  /** The port the service listens on, the one chosen for it when it was asked for 0.
+   * @return the port */
+  port(): I32 { this.listeningPort };
+
+  /** Stops the service: its listener closes and every connection ends.
+   * @return whether it was still running */
+  stop(): Bool { this.process.stop() };
+};
+
+/** Does what a handler asked, for one connection.
+ * @param stream  the connection
+ * @param action  what the handler asked
+ * @return whether the connection stays open */
+let _act = fn(stream: Stream, action: Action): Bool {
+  match (action) {
+    Continue => true,
+    Reply(data) => {
+      stream.write(data);
+      true
+    },
+    Close => false,
+  }
+};
+
+/** Serves one connection in its own process: secures it when there is a TLS configuration, opens
+ * its session, then reads until it closes, handling every whole frame in a read before the next
+ * read, and each message as it comes.
+ * @param stream  the accepted connection, which this process owns
+ * @param service  the service it belongs to
+ * @param tls  the server's TLS configuration, or null for plain TCP
+ * @param handshakeMs  how long the TLS handshake may take before the connection is closed
+ * @param inbox  this process's inbox */
+let _serveConnection<P, M> = fn(
+  stream: Stream, service: Service<P, M>, tls: ?Config, handshakeMs: I32, inbox: Inbox<M>
+) {
+  let secured = tls == null ? stream : Tls.secureServerWithin(stream, tls as Config, handshakeMs);
+  if (secured == null) { return; }
+  let connection = secured as Stream;
+  let session = service.open({
+    host: connection.peerHost(),
+    port: connection.peerPort(),
+    localHost: connection.localHost(),
+    localPort: connection.localPort(),
+  }, Process.self(inbox));
+  let framer = new Framer(service.frame);
+  let open = true;
+
+  while (open) {
+    match (connection.readOr(inbox, 65536)) {
+      Data(chunk) => {
+        if (chunk.len() == 0) {
+          open = false;
+        } else {
+          framer.push(chunk);
+          let raw = framer.next();
+
+          while (open && (raw != null)) {
+            open = _act(connection, session.packet(service.decode(raw as Bytes)));
+            raw = open ? framer.next() : null;
+          }
+        }
+      },
+      Message(value) => { open = _act(connection, session.message(value)); },
+    };
+  }
+  connection.close();
+};
+
+/** Starts a stream service. An acceptor process takes each connection and gives it a process of
+ * its own, in a scope that ends with the acceptor, so a slow handshake never stalls the acceptor
+ * and stopping the server ends every connection. A connection ends when its peer closes, a
+ * handler asks to `Close`, its stream is malformed or overflows its framer, or a handler throws.
+ * @tparam P  the decoded packet
+ * @tparam M  the messages a connection's process receives
+ * @param host  the address to listen on, empty for every address
+ * @param port  the port to listen on, 0 for any free one
+ * @param service  how each connection is framed, decoded and handled
+ * @param tls  the TLS configuration to secure each connection with, or null for plain TCP
+ * @param handshakeMs  how long a TLS handshake may take before its connection is closed; 10 s when
+ *   null
+ * @return the running server
+ * @throws Bytes saying why if the listener cannot be made */
+export let serveTcp<P, M> = fn(
+  host: Bytes, port: I32, service: Service<P, M>, ?tls: Config, ?handshakeMs: I32
+): Server {
+  let limit = handshakeMs ?? 10000;
+  let listener = Tcp.listen(host, port);
+  let listeningPort = listener.port();
+  let acceptor = Process.spawn<I32>(fn(_: Inbox<I32>) {
+    Process.scoped(fn(scope: Scope) {
+      while (true) {
+        let stream = listener.accept();
+        Process.spawnIn<M>(scope, fn(inbox: Inbox<M>) {
+          _serveConnection(stream, service, tls, limit, inbox);
+        });
+      }
+    });
+  });
+  new Server(acceptor, listeningPort)
+};

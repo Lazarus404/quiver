@@ -1,0 +1,56 @@
+package quiver;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.concurrent.Process as Process;
+import type { Inbox, Process } from std.concurrent.Process;
+import { Framer, lengthPrefixed } from quiver.Framer;
+import type { Peer, Service, Session } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+
+/// A packet as a total decoder gives it: a command, or the bytes it could not read.
+enum Packet { Ping; Echo(text: Bytes); Malformed(raw: Bytes); }
+
+let decode = fn(raw: Bytes): Packet {
+  match (raw) {
+    bits[u8(_), u8(0), rest(_)] => Packet.Ping,
+    bits[u8(_), u8(1), rest(text)] => Packet.Echo(text),
+    _ => Packet.Malformed(raw),
+  }
+};
+
+let testService = fn(t: Test) {
+  let inbox = new Inbox<Bytes>();
+  let peer: Peer = { host: "127.0.0.1", port: 3478, localHost: "127.0.0.1", localPort: 5000 };
+  let service: Service<Packet, Bytes> = {
+    frame: lengthPrefixed(1, true),
+    decode: decode,
+    open: fn(opened: Peer, _: Process<Bytes>): Session<Packet, Bytes> {
+      T.equal(t, opened, peer);
+      {
+        packet: fn(packet: Packet): Action {
+          match (packet) {
+            Ping => Action.Continue,
+            Echo(text) => Action.Reply(text),
+            Malformed(_) => Action.Close,
+          }
+        },
+        message: fn(text: Bytes): Action { Action.Reply(text) },
+      }
+    },
+  };
+  let session = service.open(peer, Process.self(inbox));
+
+  // Frames found by the service's framer, decoded and handled in order.
+  let framer = new Framer(service.frame);
+  framer.push("\x02\x00\x04\x01hi\x03\x07x");
+  let actions = Array.new<Action>(0);
+  let frame = framer.next();
+
+  while (frame != null) {
+    actions.push(session.packet(service.decode(frame as Bytes)));
+    frame = framer.next();
+  }
+  T.equal(t, actions, [Action.Continue, Action.Reply("hi"), Action.Close]);
+  T.equal(t, session.message("tick"), Action.Reply("tick"));
+};

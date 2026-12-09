@@ -1,0 +1,49 @@
+package quiver;
+
+/** @file
+ * The types a socket service is made of: how its stream is framed, how a frame is decoded, and
+ * the per-connection session that handles packets and messages. */
+
+import type { Process } from std.concurrent.Process;
+import type { Frame } from quiver.Framer;
+
+/** What a packet or message handler asks its connection loop to do next: `Continue` reading,
+ * send a `Reply` of `data` to the peer first, or `Close` the connection. */
+export enum Action { Continue; Reply(data: Bytes); Close; }
+
+/// The remote and local endpoints of a connection.
+export typedef Peer = {
+  /// The peer's numeric host.
+  let host: Bytes;
+  /// The peer's port.
+  let port: I32;
+  /// The numeric host of this end.
+  let localHost: Bytes;
+  /// The port of this end.
+  let localPort: I32;
+};
+
+/** A connection's handlers, made by `Service.open` in the connection's own process.
+ * @tparam P  the decoded packet
+ * @tparam M  the messages the connection's process receives */
+export typedef Session<P, M> = {
+  /// Handles each decoded packet, in the order the peer sent them.
+  let packet: (P) -> Action;
+  /// Handles each message another process sends the connection.
+  let message: (M) -> Action;
+};
+
+/** What a socket service does with each connection: frames its stream, decodes each frame, and
+ * opens a session to handle the packets and messages.
+ * @tparam P  the decoded packet
+ * @tparam M  the messages a connection's process receives */
+export typedef Service<P, M> = {
+  /// Finds the frames in a connection's stream.
+  let frame: Frame;
+  /** Decodes a frame. It is total: it gets every frame `frame` finds and never throws, so `P`
+   * carries its own case for a malformed packet, as jello-packet's `HeaderResult` does, and the
+   * session's packet handler decides what that case means. */
+  let decode: (Bytes) -> P;
+  /// Opens a connection's session, given its endpoints and its own process.
+  let open: (Peer, Process<M>) -> Session<P, M>;
+};

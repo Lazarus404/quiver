@@ -1,4 +1,8 @@
 package quiver;
 
-// The version of the quiver package.
+/** @file
+ * Facts about the quiver package. */
+
+/** The version of the quiver package.
+ * @return the version, as `"0.1.0"` */
 export let version = fn(): Bytes { "0.1.0" };
