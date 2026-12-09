@@ -1,0 +1,4 @@
+package quiver;
+
+// The version of the quiver package.
+export let version = fn(): Bytes { "0.1.0" };

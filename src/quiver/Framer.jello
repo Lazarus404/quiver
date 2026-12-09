@@ -1,0 +1,102 @@
+package quiver;
+
+/* A framer's measure of BUFFERED, the bytes a stream has delivered so far:
+ * the length of the first whole frame, which may be more than BUFFERED holds
+ * once its header says how long it is; 0 when more bytes are needed to tell
+ * or a negative value when the bytes are malformed. Saying the length early
+ * lets a Framer join the pieces of a frame once, when they have all come. */
+export typedef Frame = (Bytes) -> I32;
+
+// One datagram, as pushed, is one frame.
+export let whole: Frame = fn(buffered: Bytes): I32 { buffered.len() };
+
+/* Frames led by a big-endian length of SIZE bytes, one, two or four, which
+ * counts the prefix itself when INCLUDES_HEADER. */
+export let lengthPrefixed = fn(size: I32 = 2, includesHeader: Bool = false): Frame {
+  if ((size != 1) && (size != 2) && (size != 4)) {
+    throw `lengthPrefixed: size must be 1, 2, or 4, not ${size}`;
+  }
+  fn(buffered: Bytes): I32 {
+    if (buffered.len() < size) { return 0; }
+    let length = 0;
+    let at = 0;
+    while (at < size) { length = (length << 8) | Bytes.get_u8(buffered, at++); }
+    let total = includesHeader ? length : size + length;
+    total < size ? -1 : total
+  }
+};
+
+/* Splits the chunks a stream delivers into frames, in order. A frame inside
+ * one chunk is a view of it; one spread over several is joined once, when
+ * its last bytes arrive, or when FRAME cannot tell its length sooner. */
+export typedef Framer = {
+  let frame: Frame;
+  let max: I32;
+  // The bytes measured so far, then the chunks pushed since, and their total.
+  let head: Bytes;
+  let rest: Array<Bytes>;
+  let size: I32;
+  // The length of the frame at the front of head, once known, otherwise 0.
+  let want: I32;
+};
+
+export prototype Framer {
+  init(frame: Frame, max: I32 = 1048576) {
+    if (max < 1) { throw `Framer.init: max must be at least 1, not ${max}`; }
+    this.frame = frame;
+    this.max = max;
+    this.head = "";
+    this.rest = [];
+    this.size = 0;
+    this.want = 0;
+  };
+
+  /* Buffers CHUNK, throwing when more than max bytes would wait. An empty
+   * chunk adds nothing. */
+  push(chunk: Bytes) {
+    if (chunk.len() > this.max - this.size) {
+      throw `Framer.push: buffered data exceeds ${this.max} bytes`;
+    }
+    if (chunk.len() == 0) { return; }
+    if (this.size == 0) { this.head = chunk; } else { this.rest.push(chunk); }
+    this.size += chunk.len();
+  };
+
+  // The next whole frame, or null until more bytes arrive.
+  next(): ?Bytes {
+    while (true) {
+      if (this.head.len() == 0) {
+        if (this.rest.len() == 0) { return null; }
+        this.head = this.rest.shift() as Bytes;
+      }
+
+      if (this.want == 0) {
+        let length = this.frame(this.head);
+        if (length < 0) { throw "Framer.next: malformed frame"; }
+
+        if (length > this.max) {
+          throw `Framer.next: a frame of ${length} bytes exceeds ${this.max}`;
+        }
+        if ((length == 0) && (this.rest.len() == 0)) { return null; }
+        this.want = length;
+      }
+
+      if ((this.want > 0) && (this.want <= this.head.len())) {
+        let out = Bytes.slice(this.head, 0, this.want);
+        this.head = Bytes.slice(this.head, this.want, this.head.len() - this.want);
+        this.size -= this.want;
+        this.want = 0;
+        return out;
+      }
+      if (this.want > this.size) { return null; }
+      this._join();
+    }
+  };
+
+  // Joins head and the chunks after it into one.
+  _join() {
+    this.rest.unshift(this.head);
+    this.head = this.rest.join("");
+    this.rest = [];
+  };
+};

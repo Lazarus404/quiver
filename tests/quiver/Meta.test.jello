@@ -1,0 +1,7 @@
+package quiver;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import { version } from quiver.Meta;
+
+let testVersion = fn(t: Test) { T.equal(t, version(), "0.1.0"); };

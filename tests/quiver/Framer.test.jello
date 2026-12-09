@@ -1,0 +1,111 @@
+package quiver;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import { Framer, lengthPrefixed, whole } from quiver.Framer;
+
+let testSplitHeader = fn(t: Test) {
+  let framer = new Framer(lengthPrefixed());
+  framer.push("\x00");
+  T.equal(t, framer.next(), null);
+  framer.push("\x03abc");
+  T.equal(t, framer.next(), "\x00\x03abc");
+  T.equal(t, framer.next(), null);
+};
+
+let testManyFrames = fn(t: Test) {
+  let framer = new Framer(lengthPrefixed());
+  framer.push("\x00\x01a\x00\x02bc");
+  T.equal(t, framer.next(), "\x00\x01a");
+  T.equal(t, framer.next(), "\x00\x02bc");
+  T.equal(t, framer.next(), null);
+};
+
+let testWhole = fn(t: Test) {
+  let framer = new Framer(whole);
+  framer.push("datagram");
+  T.equal(t, framer.next(), "datagram");
+  T.equal(t, framer.next(), null);
+  // Datagrams pushed before any is taken stay apart.
+  framer.push("one");
+  framer.push("");
+  framer.push("two");
+  T.equal(t, framer.next(), "one");
+  T.equal(t, framer.next(), "two");
+  T.equal(t, framer.next(), null);
+};
+
+let testTrickle = fn(t: Test) {
+  let framer = new Framer(lengthPrefixed(4));
+  framer.push("\x00\x00\x10\x00");
+  let i = 0;
+
+  while (i < 4095) {
+    framer.push("x");
+    T.equal(t, framer.next(), null);
+    i++;
+  }
+  framer.push("y");
+  let frame = framer.next() ?? "";
+  T.equal(t, frame.len(), 4100);
+  T.equal(t, Bytes.slice(frame, 4099, 1), "y");
+  T.equal(t, framer.next(), null);
+};
+
+// A frame and the next one's first bytes in one chunk, the rest in another.
+let testAcrossChunks = fn(t: Test) {
+  let framer = new Framer(lengthPrefixed(1));
+  framer.push("\x01a\x03b");
+  T.equal(t, framer.next(), "\x01a");
+  T.equal(t, framer.next(), null);
+  framer.push("cd\x00");
+  T.equal(t, framer.next(), "\x03bcd");
+  T.equal(t, framer.next(), "\x00");
+  T.equal(t, framer.next(), null);
+};
+
+// A framer that says 0 until a frame is whole still gets every byte.
+let testLateLength = fn(t: Test) {
+  let line = fn(buffered: Bytes): I32 {
+    let at = buffered.indexOf("\n");
+    at < 0 ? 0 : at + 1
+  };
+  let framer = new Framer(line);
+  framer.push("ab");
+  framer.push("c\nd");
+  framer.push("\n");
+  T.equal(t, framer.next(), "abc\n");
+  T.equal(t, framer.next(), "d\n");
+  T.equal(t, framer.next(), null);
+};
+
+let testIncludingHeader = fn(t: Test) {
+  let framer = new Framer(lengthPrefixed(2, true));
+  framer.push("\x00\x04ok");
+  T.equal(t, framer.next(), "\x00\x04ok");
+  T.throws(t, fn() {
+    lengthPrefixed(3);
+    null
+  });
+};
+
+let testOverflow = fn(t: Test) {
+  let framer = new Framer(lengthPrefixed(), 4);
+  T.throws(t, fn() {
+    framer.push("12345");
+    null
+  });
+  // A length past max throws as soon as the header says so.
+  let large = new Framer(lengthPrefixed(), 8);
+  large.push("\x00\x09");
+  T.throws(t, fn() {
+    large.next();
+    null
+  });
+  let malformed = new Framer(fn(_: Bytes): I32 { -1 });
+  malformed.push("x");
+  T.throws(t, fn() {
+    malformed.next();
+    null
+  });
+};
