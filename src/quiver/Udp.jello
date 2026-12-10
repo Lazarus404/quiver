@@ -1,0 +1,224 @@
+package quiver;
+
+/** @file
+ * Datagram servers: a UDP service whose readers each own a socket and the sessions of the peers
+ * it hears from. */
+
+import std.concurrent.Process as Process;
+import type { Inbox, Process, Scope } from std.concurrent.Process;
+import type { HashMap } from std.core.HashMap;
+import std.net.Udp as Udp;
+import type { Address, Socket } from std.net.Udp;
+import { Framer, whole } from quiver.Framer;
+import type { Peer, Server, Service, Session } from quiver.Sockets;
+import { Server, act, handleFrames } from quiver.Sockets;
+
+/** A message for one peer's session, as its forwarder hands it to the reader; an enum, since an
+ * inbox carries only checked types. */
+enum _Routed<M> { ToPeer(address: Address, id: I32, value: M); }
+
+/// A peer's session on a reader.
+typedef _Entry<P, M> = {
+  /// Tells this session's messages from those of an earlier session of the same peer.
+  let id: I32;
+  /// The session `Service.open` made.
+  let session: Session<P, M>;
+  /// The process that forwards the session's messages to the reader.
+  let forwarder: Process<M>;
+  /// When the peer last sent a datagram, as `Process.now` gives it.
+  let seen: I32;
+};
+
+/// How long a reader waits after a failed receive before it tries again.
+let _RETRY_MS = 100;
+
+/** Ends a peer's session: forgets it and stops its forwarder. Does nothing when it has none.
+ * @param sessions  the reader's sessions
+ * @param address  the peer */
+let _end<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, address: Address) {
+  let entry = sessions.get(address);
+
+  if (entry != null) {
+    entry.forwarder.stop();
+    sessions.remove(address);
+  }
+};
+
+/** Handles one datagram: opens the peer's session when it has none, then handles every whole
+ * frame in the datagram, in order. A partial frame left at the end is dropped, since a frame
+ * never spans datagrams.
+ * @param socket  the reader's socket
+ * @param service  the service
+ * @param sessions  the reader's sessions
+ * @param address  the peer that sent it
+ * @param data  the datagram's bytes
+ * @param scope  the reader's scope, for a new session's forwarder
+ * @param reader  the reader's process, to which forwarders hand messages
+ * @param now  the time, as `Process.now` gives it
+ * @param id  the id a session made for this datagram takes
+ * @param maxSessions  the most sessions the reader keeps; a new peer's datagram is dropped once
+ *   it has that many
+ * @return whether the peer's session stays open
+ * @throws whatever the framer or a handler throws */
+let _datagram<P, M> = fn(
+  socket: Socket, service: Service<P, M>, sessions: HashMap<Address, _Entry<P, M>>,
+  address: Address, data: Bytes, scope: Scope, reader: Process<_Routed<M>>, now: I32, id: I32,
+  maxSessions: I32
+): Bool {
+  let known = sessions.get(address);
+  if ((known == null) && (sessions.size() >= maxSessions)) { return true; }
+
+  let entry = match (known) {
+    null => {
+      let forwarder = Process.spawnIn<M>(scope, fn(mail: Inbox<M>) {
+        while (true) { reader.send(_Routed.ToPeer(address, id, mail.receive())); }
+      });
+      let peer: Peer = {
+        host: Udp.hostOf(address),
+        port: Udp.portOf(address),
+        localHost: socket.localHost(),
+        localPort: socket.port(),
+      };
+
+      let session = try { service.open(peer, forwarder) } catch (e) {
+        forwarder.stop();
+        throw e;
+      };
+      let made: _Entry<P, M> = { id: id, session: session, forwarder: forwarder, seen: now };
+      sessions.set(address, made);
+      made
+    },
+    found => {
+      found.seen = now;
+      found
+    },
+  };
+  let send = fn(reply: Bytes) { socket.sendTo(reply, address); };
+
+  // A framer gives no frame of no bytes, but an empty datagram is a whole one.
+  if ((data.len() == 0) && (service.frame == whole)) {
+    return act(entry.session.packet(service.decode(data)), send);
+  }
+  let framer = new Framer(service.frame);
+  framer.push(data);
+  handleFrames(framer, service, entry.session, send)
+};
+
+/** Ends every session whose peer has sent nothing for IDLE_MS.
+ * @param sessions  the reader's sessions
+ * @param now  the time, as `Process.now` gives it
+ * @param idleMs  how long a peer may stay silent */
+let _sweep<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, now: I32, idleMs: I32) {
+  let stale = Array.new<Address>(0);
+
+  for (address, entry in sessions) {
+    if (now - entry.seen >= idleMs) { stale.push(address); }
+  }
+  for (address in stale) { _end(sessions, address); }
+};
+
+/** Serves one socket until stopped. Each peer gets a session, made on its first datagram, and a
+ * forwarder process whose handle the session is given, so a message sent to it reaches that
+ * session alone. A peer whose datagram is malformed, whose handler throws, or whose reply cannot
+ * be sent loses its session, unreported; the others keep theirs. Idle sessions are swept at least
+ * every IDLE_MS, busy or not.
+ * @param socket  the socket, which this process owns
+ * @param service  the service
+ * @param idleMs  how long a peer may stay silent before its session ends
+ * @param maxSessions  the most sessions this reader keeps
+ * @param inbox  this process's inbox, where forwarders hand over messages */
+let _serveReader<P, M> = fn(
+  socket: Socket, service: Service<P, M>, idleMs: I32, maxSessions: I32,
+  inbox: Inbox<_Routed<M>>
+) {
+  let reader = Process.self(inbox);
+  Process.scoped(fn(scope: Scope) {
+    let sessions = new HashMap<Address, _Entry<P, M>>();
+    let swept = Process.now();
+    let datagrams = 0;
+
+    while (true) {
+      // A failed receive is waited out rather than ending the reader and its sessions.
+      let received = try { socket.receiveOrWithin(inbox, 65536, idleMs) } catch (_) {
+        Process.sleep(_RETRY_MS);
+        null
+      };
+      let now = Process.now();
+
+      // The peer whose session ends, when one does.
+      let ended: ?Address = match (received) {
+        null => null,
+        Datagram(datagram) => {
+          let address = datagram.address;
+          datagrams++;
+
+          let open = try {
+            _datagram(
+              socket, service, sessions, address, datagram.data, scope, reader, now, datagrams,
+              maxSessions
+            )
+          } catch (_) { false };
+          open ? null : address
+        },
+        Message(ToPeer(address, id, value)) => match (sessions.get(address)) {
+          null => null,
+          entry => if (entry.id != id) { null } else {
+            let send = fn(reply: Bytes) { socket.sendTo(reply, address); };
+            let open = try { act(entry.session.message(value), send) } catch (_) { false };
+            open ? null : address
+          },
+        },
+      };
+      if (ended != null) { _end(sessions, ended as Address); }
+
+      if (now - swept >= idleMs) {
+        _sweep(sessions, now, idleMs);
+        swept = now;
+      }
+    }
+  });
+};
+
+/** Starts a datagram service. Each reader is a process that owns one socket and the sessions of
+ * the peers it hears from; more than one reader binds shared sockets, among which Linux spreads
+ * the peers, while BSD and macOS may give one socket all of them.
+ * @tparam P  the decoded packet
+ * @tparam M  the messages a session's process receives
+ * @param host  the address to bind, empty for every address
+ * @param port  the port to bind, 0 for any free one
+ * @param service  how each datagram is framed, decoded and handled
+ * @param readers  how many sockets serve the port
+ * @param idleMs  how long a peer may stay silent before its session ends
+ * @param maxSessions  the most sessions each reader keeps; a datagram from a new peer is dropped
+ *   while its reader has that many
+ * @return the running server
+ * @throws Bytes saying what is wrong if `readers`, `idleMs` or `maxSessions` is less than 1, or a
+ *   socket cannot be bound */
+export let serveUdp<P, M> = fn(
+  host: Bytes, port: I32, service: Service<P, M>, readers: I32 = 1, idleMs: I32 = 30000,
+  maxSessions: I32 = 10000
+): Server {
+  if (readers < 1) { throw `serveUdp: readers must be at least 1, not ${readers}`; }
+  if (idleMs < 1) { throw `serveUdp: idleMs must be at least 1, not ${idleMs}`; }
+  if (maxSessions < 1) { throw `serveUdp: maxSessions must be at least 1, not ${maxSessions}`; }
+  let sockets = [Udp.bind(host, port, readers > 1)];
+  let listeningPort = sockets[0].port();
+
+  try {
+    while (sockets.len() < readers) { sockets.push(Udp.bind(host, listeningPort, true)); }
+  } catch (e) {
+    for (socket in sockets) { socket.close(); }
+    throw e;
+  };
+  let server = Process.spawn<I32>(fn(inbox: Inbox<I32>) {
+    Process.scoped(fn(scope: Scope) {
+      for (socket in sockets) {
+        Process.spawnIn<_Routed<M>>(scope, fn(mail: Inbox<_Routed<M>>) {
+          _serveReader(socket, service, idleMs, maxSessions, mail);
+        });
+      }
+      inbox.receive();
+    });
+  });
+  new Server(server, listeningPort)
+};

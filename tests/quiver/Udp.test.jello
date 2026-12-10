@@ -1,0 +1,218 @@
+package quiver;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.concurrent.Process as Process;
+import type { Inbox, Process } from std.concurrent.Process;
+import std.net.Udp as Udp;
+import type { Socket } from std.net.Udp;
+import { lengthPrefixed, whole } from quiver.Framer;
+import type { Peer, Service, Session } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+import { serveUdp } from quiver.Udp;
+
+/// A session opened for the peer on a port, with the process that reaches it.
+enum Note { Opened(port: I32, process: Process<Bytes>); }
+
+/** An echo service that tells the test of each session it opens. "close" closes the session, a
+ * frame holding "boom" makes its handler throw, and a message is sent on to the peer.
+ * @param main  the test's process
+ * @param frame  how datagrams are framed
+ * @return the service */
+let echo = fn(main: Process<Note>, frame: (Bytes) -> I32): Service<Bytes, Bytes> {
+  {
+    frame: frame,
+    decode: fn(raw: Bytes): Bytes { raw },
+    open: fn(peer: Peer, process: Process<Bytes>): Session<Bytes, Bytes> {
+      main.send(Note.Opened(peer.port, process));
+      {
+        packet: fn(raw: Bytes): Action {
+          if (raw.indexOf("boom") >= 0) { throw "boom"; }
+          raw == "close" ? Action.Close : Action.Reply(raw)
+        },
+        message: fn(value: Bytes): Action { Action.Reply(value) },
+      }
+    },
+  }
+};
+
+/** Waits for the next session opened.
+ * @param notes  the test's inbox
+ * @return the port of its peer, and the process that reaches it */
+let opened = fn(notes: Inbox<Note>): Tuple<I32, Process<Bytes>> {
+  match (notes.receive()) { Opened(port, process) => (port, process) }
+};
+
+/** Sends a datagram and gives the reply.
+ * @param socket  the client
+ * @param port  the server's port
+ * @param data  the datagram
+ * @return the reply's bytes, or null when none comes within a second */
+let ask = fn(socket: Socket, port: I32, data: Bytes): ?Bytes {
+  socket.sendToHost(data, "127.0.0.1", port);
+
+  match (socket.receiveWithin(64, 1000)) {
+    null => null,
+    datagram => datagram.data,
+  }
+};
+
+let testUdp = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole));
+  let client = Udp.bind("127.0.0.1", 0);
+  T.equal(t, ask(client, server.port(), "ping"), "ping");
+  let (_, session) = opened(notes);
+  session.send("tick");
+  T.equal(t, client.receive(64).data, "tick");
+  client.sendToHost("close", "127.0.0.1", server.port());
+  T.equal(t, client.receiveWithin(64, 50), null);
+  // A closed session opens again on the peer's next datagram.
+  T.equal(t, ask(client, server.port(), "again"), "again");
+  opened(notes);
+  client.close();
+  T.equal(t, server.stop(), true);
+};
+
+/// A message for one peer's session reaches that peer alone.
+let testMessagesReachTheirPeer = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole));
+  let a = Udp.bind("127.0.0.1", 0);
+  let b = Udp.bind("127.0.0.1", 0);
+  T.equal(t, ask(a, server.port(), "a"), "a");
+  let (aPort, aSession) = opened(notes);
+  T.equal(t, ask(b, server.port(), "b"), "b");
+  opened(notes);
+  T.equal(t, aPort, a.port());
+  aSession.send("for a");
+  T.equal(t, a.receive(64).data, "for a");
+  T.equal(t, b.receiveWithin(64, 100), null);
+  a.close();
+  b.close();
+  server.stop();
+};
+
+/// Every whole frame in a datagram is handled, and a partial one is not kept for the next.
+let testFramesInADatagram = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), lengthPrefixed(1)));
+  let client = Udp.bind("127.0.0.1", 0);
+  client.sendToHost("\x01a\x02bc\x05tr", "127.0.0.1", server.port());
+  T.equal(t, client.receive(64).data, "\x01a");
+  T.equal(t, client.receive(64).data, "\x02bc");
+  T.equal(t, ask(client, server.port(), "\x01d"), "\x01d");
+  client.close();
+  server.stop();
+};
+
+/// A malformed datagram or a handler that throws ends that peer's session, not the others'.
+let testBadPeer = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), lengthPrefixed(1, true)));
+  let good = Udp.bind("127.0.0.1", 0);
+  let bad = Udp.bind("127.0.0.1", 0);
+  T.equal(t, ask(good, server.port(), "\x02g"), "\x02g");
+  opened(notes);
+  bad.sendToHost("\x00", "127.0.0.1", server.port());
+  opened(notes);
+  T.equal(t, ask(good, server.port(), "\x02h"), "\x02h");
+  bad.sendToHost("\x05boom", "127.0.0.1", server.port());
+  opened(notes);
+  T.equal(t, ask(good, server.port(), "\x02i"), "\x02i");
+  good.close();
+  bad.close();
+  server.stop();
+};
+
+/// Idle sessions are swept even while other peers keep the server busy.
+let testSweepUnderTraffic = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole), 1, 50);
+  let quiet = Udp.bind("127.0.0.1", 0);
+  let busy = Udp.bind("127.0.0.1", 0);
+  T.equal(t, ask(quiet, server.port(), "hello"), "hello");
+  let (_, quietSession) = opened(notes);
+  T.equal(t, ask(busy, server.port(), "0"), "0");
+  opened(notes);
+  let i = 0;
+
+  while (i < 20) {
+    T.equal(t, ask(busy, server.port(), "x"), "x");
+    Process.sleep(10);
+    i++;
+  }
+  T.isTrue(t, quietSession.joinWithin(1000) != null);
+  T.equal(t, quietSession.send("late"), false);
+  T.equal(t, quiet.receiveWithin(64, 100), null);
+  quiet.close();
+  busy.close();
+  server.stop();
+};
+
+/** Shared readers serve the same port, each peer keeping its session. Linux spreads the peers
+ * among the readers; BSD and macOS may give one of them every peer. */
+let testReaders = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole), 3);
+  let clients = Array.new<Socket>(0);
+
+  while (clients.len() < 8) { clients.push(Udp.bind("127.0.0.1", 0)); }
+
+  for (client in clients) {
+    T.equal(t, ask(client, server.port(), "one"), "one");
+    T.equal(t, ask(client, server.port(), "two"), "two");
+  }
+  let sessions = 0;
+
+  while (let Opened(port, _) = notes.receiveWithin(100)) {
+    for (client in clients) {
+      if (client.port() == port) { sessions++; }
+    }
+  }
+  T.equal(t, sessions, 8);
+  for (client in clients) { client.close(); }
+  T.equal(t, server.stop(), true);
+};
+
+/// A reader keeps at most `maxSessions` sessions, dropping new peers' datagrams until one ends.
+let testMaxSessions = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole), 1, 30000, 1);
+  let first = Udp.bind("127.0.0.1", 0);
+  let second = Udp.bind("127.0.0.1", 0);
+  T.equal(t, ask(first, server.port(), "a"), "a");
+  second.sendToHost("b", "127.0.0.1", server.port());
+  T.equal(t, second.receiveWithin(64, 100), null);
+  T.equal(t, ask(first, server.port(), "c"), "c");
+  first.sendToHost("close", "127.0.0.1", server.port());
+  T.equal(t, ask(second, server.port(), "d"), "d");
+  first.close();
+  second.close();
+  server.stop();
+};
+
+/// An empty datagram is a whole frame, and comes back empty.
+let testEmptyDatagram = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole));
+  let client = Udp.bind("127.0.0.1", 0);
+  T.equal(t, ask(client, server.port(), ""), "");
+  client.close();
+  server.stop();
+};
+
+/// Stopping the server ends its readers and every session.
+let testStop = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole));
+  let client = Udp.bind("127.0.0.1", 0);
+  T.equal(t, ask(client, server.port(), "ping"), "ping");
+  let (_, session) = opened(notes);
+  T.equal(t, server.stop(), true);
+  session.join();
+  T.equal(t, session.send("late"), false);
+  client.sendToHost("again", "127.0.0.1", server.port());
+  T.equal(t, client.receiveWithin(64, 100), null);
+  client.close();
+};

@@ -10,7 +10,7 @@ import std.net.Tls as Tls;
 import { lengthPrefixed } from quiver.Framer;
 import type { Service, Session, Peer } from quiver.Sockets;
 import { Action } from quiver.Sockets;
-import { serveTcp } from quiver.Tcp;
+import { dial, serveTcp } from quiver.Tcp;
 
 /// What a test's sessions tell the test.
 enum Note { Opened(process: Process<Bytes>); }
@@ -89,4 +89,71 @@ let testStalledHandshake = fn(t: Test) {
   T.equal(t, silent.readWithin(64, 5000), "");
   silent.close();
   server.stop();
+};
+
+/** A client service that hands each frame it receives to the test and sends each message on.
+ * @param main  the test's process
+ * @return the service */
+let forwarding = fn(main: Process<Bytes>): Service<Bytes, Bytes> {
+  {
+    frame: lengthPrefixed(),
+    decode: fn(raw: Bytes): Bytes { raw },
+    open: fn(_: Peer, _: Process<Bytes>): Session<Bytes, Bytes> {
+      {
+        packet: fn(raw: Bytes): Action {
+          main.send(raw);
+          Action.Continue
+        },
+        message: fn(value: Bytes): Action { value == "bye" ? Action.Close : Action.Reply(value) },
+      }
+    },
+  }
+};
+
+let testDial = fn(t: Test) {
+  let server = serveTcp("127.0.0.1", 0, echo);
+  let received = new Inbox<Bytes>();
+  let connection = dial("127.0.0.1", server.port(), forwarding(Process.self(received)));
+  connection.send("\x00\x02hi");
+  T.equal(t, received.receive(), "\x00\x02hi");
+  // Close from a handler ends the connection and its process.
+  connection.send("bye");
+  connection.join();
+  T.equal(t, connection.send("\x00\x01x"), false);
+  server.stop();
+};
+
+let testDialTls = fn(t: Test) {
+  let server = serveTcp("127.0.0.1", 0, echo, Tls.server(cert, key));
+  let received = new Inbox<Bytes>();
+  let client = forwarding(Process.self(received));
+  let connection = dial("localhost", server.port(), client, Tls.client(cert));
+  connection.send("\x00\x02ok");
+  T.equal(t, received.receive(), "\x00\x02ok");
+  connection.stop();
+  // A certificate for another name fails the dial itself.
+  T.throws(t, fn() {
+    dial("127.0.0.1", server.port(), client, Tls.client(cert));
+    null
+  });
+  server.stop();
+};
+
+/// A dial that cannot connect, or whose server never answers the handshake, throws.
+let testDialFails = fn(t: Test) {
+  let received = new Inbox<Bytes>();
+  let client = forwarding(Process.self(received));
+  let closed = Tcp.listen("127.0.0.1", 0);
+  let port = closed.port();
+  closed.close();
+  T.throws(t, fn() {
+    dial("127.0.0.1", port, client);
+    null
+  });
+  let silent = Tcp.listen("127.0.0.1", 0);
+  T.throws(t, fn() {
+    dial("localhost", silent.port(), client, Tls.client(cert), 100);
+    null
+  });
+  silent.close();
 };

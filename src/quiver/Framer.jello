@@ -28,9 +28,9 @@ export let lengthPrefixed = fn(size: I32 = 2, includesHeader: Bool = false): Fra
   }
   fn(buffered: Bytes): I32 {
     if (buffered.len() < size) { return 0; }
-    let length = 0;
-    let at = 0;
-    while (at < size) { length = (length << 8) | Bytes.get_u8(buffered, at++); }
+    let length = size == 1 ? Bytes.get_u8(buffered, 0)
+      : size == 2 ? Bytes.readU16Be(buffered, 0)
+      : Bytes.readU32Be(buffered, 0);
     let total = includesHeader ? length : size + length;
     total < size ? -1 : total
   }

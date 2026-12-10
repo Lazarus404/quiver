@@ -1,5 +1,5 @@
 {
   "name": "quiver",
   "version": "0.1.0",
-  "description": "Framing and socket helpers for Jello"
+  "description": "A socket layer for Jello: framing, stream and datagram servers, and clients"
 }
