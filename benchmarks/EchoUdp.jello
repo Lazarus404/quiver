@@ -1,0 +1,51 @@
+package quiver.benchmarks;
+
+// The raw std.net echo_udp workload, run through quiver's UDP session loop.
+import std.concurrent.Process as Process;
+import type { Inbox, Process } from std.concurrent.Process;
+import std.net.Udp as Udp;
+import { whole } from quiver.Framer;
+import type { Peer, Service, Session } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+import { serveUdp } from quiver.Udp;
+
+let C = 16;
+let K = 5000;
+let message = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+let service: Service<Bytes, Bytes> = {
+  frame: whole, decode: fn(raw: Bytes): Bytes { raw },
+  open: fn(_: Peer, _: Process<Bytes>): Session<Bytes, Bytes> {
+    { packet: fn(raw: Bytes): Action { Action.Reply(raw) }, message: fn(_: Bytes): Action { Action.Continue } }
+  },
+};
+
+let run = fn(): Bytes {
+  let server = serveUdp("127.0.0.1", 0, service);
+  let done = new Inbox<I32>();
+  let main = Process.self(done);
+  let start = Process.now();
+  let i = 0;
+  while (i < C) {
+    Process.spawn<I32>(fn(_: Inbox<I32>) {
+      let socket = Udp.bind("127.0.0.1", 0);
+      let right = 0;
+      let k = 0;
+      while (k < K) {
+        socket.sendToHost(message, "127.0.0.1", server.port());
+        if (socket.receive(65536).data == message) { right++; }
+        k++;
+      }
+      socket.close();
+      main.send(right);
+    });
+    i++;
+  }
+  let total = 0;
+  i = 0;
+  while (i < C) { total += done.receive(); i++; }
+  server.stop();
+  System.assert(total == C * K);
+  "ms=" + Std.string(Process.now() - start)
+};
+run()

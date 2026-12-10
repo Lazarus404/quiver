@@ -4,17 +4,14 @@ package quiver;
  * Stream servers: a TCP or TLS service whose every connection runs in a process of its own. */
 
 import std.concurrent.Process as Process;
-import type { Inbox, Process, Scope } from std.concurrent.Process;
+import type { Inbox, Process } from std.concurrent.Process;
 import std.net.Tcp as Tcp;
 import type { Stream } from std.net.Tcp;
 import std.net.Tls as Tls;
 import type { Config } from std.net.Tls;
 import { Framer } from quiver.Framer;
 import type { Server, Service } from quiver.Sockets;
-import { Server, act, handleFrames } from quiver.Sockets;
-
-/// How long the acceptor waits after a failed accept before it tries again.
-let _RETRY_MS = 100;
+import { Server, acceptEach, act, handleFrames } from quiver.Sockets;
 
 /** Runs one connection, on either end, in the process that owns its stream: opens its session,
  * then reads until it closes, handling every whole frame in a read before the next read, and each
@@ -71,25 +68,11 @@ export let serveTcp<P, M> = fn(
   let limit = handshakeMs ?? 10000;
   let listener = Tcp.listen(host, port);
   let listeningPort = listener.port();
-  let acceptor = Process.spawn<I32>(fn(_: Inbox<I32>) {
-    Process.scoped(fn(scope: Scope) {
-      while (true) {
-        /* A failed accept, as when descriptors run out, is waited out rather than ending the
-         * server. */
-        let accepted = try { listener.accept() } catch (_) { null };
-
-        if (accepted == null) {
-          Process.sleep(_RETRY_MS);
-        } else {
-          let stream = accepted as Stream;
-          Process.spawnIn<M>(scope, fn(inbox: Inbox<M>) {
-            let secured = tls == null ? stream : Tls.secureServerWithin(stream, tls as Config, limit);
-            if (secured != null) { _runConnection(secured as Stream, service, inbox); }
-          });
-        }
-      }
+  let acceptor = acceptEach<Stream, M>(fn(): Stream { listener.accept() },
+    fn(stream: Stream, inbox: Inbox<M>) {
+      let secured = tls == null ? stream : Tls.secureServerWithin(stream, tls as Config, limit);
+      if (secured != null) { _runConnection(secured as Stream, service, inbox); }
     });
-  });
   new Server(acceptor, listeningPort)
 };
 

@@ -1,0 +1,204 @@
+package quiver;
+
+import type { Test } from std.testing;
+import std.testing as T;
+import std.concurrent.Process as Process;
+import type { Inbox, Process } from std.concurrent.Process;
+import std.net.Dtls as Dtls;
+import std.net.Udp as Udp;
+import type { Socket } from std.net.Udp;
+import { lengthPrefixed, whole } from quiver.Framer;
+import type { Service, Session, Peer } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+import { dialDtls, serveDtls } from quiver.Dtls;
+
+/// What a test's sessions tell the test.
+enum Note { Opened(peer: Peer, process: Process<Bytes>); }
+
+/// A self-signed certificate for localhost, and its key.
+let cert = "-----BEGIN CERTIFICATE-----\nMIIDCTCCAfGgAwIBAgIUXqSHNn1/LPS8R86KPQsk3E/9Ct8wDQYJKoZIhvcNAQEL\nBQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDcxOTE5MjAwOFoXDTM2MDcx\nNjE5MjAwOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF\nAAOCAQ8AMIIBCgKCAQEA2HqJDvd4nPC3p17CdwVPmHRwUmVoh/lHVZH9zPhvEViD\nNA0DJaBPQ5nZy5u6I1C4C61UpkPQyMhvG4YFlPSTP7RrlPT9/TjtPo8K0E2UyUI0\nH/0zRsQr/OfLKUNhGgm0zXRk7mL+ME5JoXqvcTIvQbIfvXuocv1vQjISz0Ekuiv7\n0MkLJ0P3+KAEY/GBnFWF5R4L3gfHJmurtKJLUh320mgOG7gmUKkhHQXWI1aml+KG\nbDLisjGNl7wx1SBZ+jPRwfCsXF+EXeG31unaBvHQastECJxlxI0aiogzx2tkDWZf\nTGYxYROby9QbWvqlwEQira1/fEl5nt5oXBf79EVivQIDAQABo1MwUTAdBgNVHQ4E\nFgQUi4C9RMKIq5wOaVhwnHgnHGm4e+AwHwYDVR0jBBgwFoAUi4C9RMKIq5wOaVhw\nnHgnHGm4e+AwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAJMRv\ntVH8VU/FD2HtFeX5leHtEnyMkuche8u0Jr2HIa3stMqUxo/307Tt0Fg80vMKruNj\ngFbPzhOEnWlgqBKOM/xOx+uXcoImaxFTyC8EE/zxW1Ius8vX8+cTkilhL0QZbIJP\nOsm4MXCBdqbygoM3qFCRHSKUzVIMRKJ6bfbyvqqVdImBlJNRI1QCRD8Nib8Raxqb\nOntcrqGd4lMnTVxkJigHj8Nv3WQh6ysKsuVmGPYbzO5DII2c3anvNXnc1eKuGY5u\n++FyMM0GMeoSgDqGFgtPkl+7yYUiErxDAkVGHWvbr/DvvFpjA7CJqVTBeIrkqcqY\ndDFYVlqzwyXHoUVdhA==\n-----END CERTIFICATE-----\n";
+let key = "-----BEGIN PRIVATE KEY-----\nMIIEuwIBADANBgkqhkiG9w0BAQEFAASCBKUwggShAgEAAoIBAQDYeokO93ic8Len\nXsJ3BU+YdHBSZWiH+UdVkf3M+G8RWIM0DQMloE9DmdnLm7ojULgLrVSmQ9DIyG8b\nhgWU9JM/tGuU9P39OO0+jwrQTZTJQjQf/TNGxCv858spQ2EaCbTNdGTuYv4wTkmh\neq9xMi9Bsh+9e6hy/W9CMhLPQSS6K/vQyQsnQ/f4oARj8YGcVYXlHgveB8cma6u0\noktSHfbSaA4buCZQqSEdBdYjVqaX4oZsMuKyMY2XvDHVIFn6M9HB8KxcX4Rd4bfW\n6doG8dBqy0QInGXEjRqKiDPHa2QNZl9MZjFhE5vL1Bta+qXARCKtrX98SXme3mhc\nF/v0RWK9AgMBAAECggEAD5B/2jugyGfmTHpbsQMIvgVhLgtsgJpDrrtYbCxQkAa1\nKEDnQQVNraaaKjGAKJndIbnMpEer80O1+Vyhehw7mhD2yzbyLAqzxBO0y1VIpU/F\nP6eM0EG6h+yChuz5Rk38WelMeHdVn1OBp8KSaqkZDLgp4A3MBriCD1haUdx1L41o\nJxxQ2SegtI9llFRq34tDwfsQk/PcvCKNY/LlF69/U6BhgLF/MeJ40gCcGr8hQwFZ\nLdd9Cp9qtDiSZBOUD7kNYUxD2kxbVf8IGyhat19cR7iZDsgJCxDh5DxR7CSRbvZ0\n7Cxe+hBDHVypmB9mDrjFiiZKnoZ38gkMQgR/B7VeYQKBgQDzBBaqEQw9Z9AxaeP3\naiEu1LIcrFwoqX8wGVAhqAWDhIG2BbzTpTwQ8aDf+Jkr77OzIcdL1Hj7qcOihD3y\nWWyGOb/qYrDbmW9pvuA9NRLTQU+ac6VvO9Mwkw7jCOUFfpX8vw18A7SGVuBDAaUw\n1itlur5heDSgyZA+dAXJMAA/owKBgQDkC3nhAcOUhmABtwK3nhhYFUQ+WdmnLksm\nf+xmzspFEDKPqSj3Nmste0od+JTXHkMGnyNIhGDrREkK7zOsjj76IKhv6EkVTFvO\noHzoBsifw/K1yQ+/Kr2OalCPTniXvOQqxqXm/4gXwlRkCpxmrHEsDorkYedLHWaY\nkmgy+Q56HwKBgQCjTqcQaF5qUX42BqvckyRzfRmobSeNZ8ICB7CyvV/fLsegE6D+\nNXb1B/uNJ1l/jhibk2KDkegvbrj6WJXsa62jUeGnV+Tz3dtiG5RDbYwWDTi6WWbe\nJjzY0qpZZZvKInQWoikkorTI5k7UmKFy/SmytljD1WzAdFOLtJpCxhAUswJ/K6YG\nrgqoZMVTmwBshLi98B4h8c1A278Ao13Y4dSy4oU3KEg4jxjbatkuVo497u7b5WiQ\nWFD+PAnV8UHXoi+X3khh9QmA85Kp/+K4BbFGtU3MJv9VBEIqBhhTUxqx+lktUwKy\nvoQqiGGpxXxCc2SOROCDtTMIEliOSqW7TAZfvwKBgEi/Q/DzzP+MKBnS6Et8Xz9H\nRThn8yhJkFUzmTYPwuMbvlkMBizP/apDQVMFSUd4vWCEL3cmRdRcpqFzLRUeFEoc\n/4n2i3IgVIYSMPgeTZmtfoDP1SapSxd98xdsEaqfLGAlRJwVAFiYtogxhzbUZBGj\nbIisvAfN2iNrEqyMghPX\n-----END PRIVATE KEY-----\n";
+
+/** A service whose sessions tell the test they opened, echo each frame, close on `\x00\x01x`,
+ * and send each message on.
+ * @param main  the test's process
+ * @return the service */
+let noting = fn(main: Process<Note>): Service<Bytes, Bytes> {
+  {
+    frame: lengthPrefixed(),
+    decode: fn(raw: Bytes): Bytes { raw },
+    open: fn(peer: Peer, process: Process<Bytes>): Session<Bytes, Bytes> {
+      main.send(Note.Opened(peer, process));
+      {
+        packet: fn(raw: Bytes): Action { raw == "\x00\x01x" ? Action.Close : Action.Reply(raw) },
+        message: fn(value: Bytes): Action { Action.Reply(value) },
+      }
+    },
+  }
+};
+
+/** Connects a client to a server on localhost.
+ * @param port  the server's port
+ * @return the secured socket */
+let connect = fn(port: I32): Socket { Dtls.connect("localhost", port, Dtls.client(cert)) };
+
+let testDtls = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveDtls("localhost", 0, noting(Process.self(notes)), Dtls.server(cert, key));
+  let client = connect(server.port());
+  let session = match (notes.receive()) {
+    Opened(peer, process) => {
+      T.equal(t, peer.port, client.port());
+      T.equal(t, peer.localPort, server.port());
+      process
+    },
+  };
+  // Every whole frame in a record is handled, and each reply is a record of its own.
+  client.send("\x00\x01a\x00\x01b");
+  T.equal(t, client.receive(64).data, "\x00\x01a");
+  T.equal(t, client.receive(64).data, "\x00\x01b");
+  session.send("tick");
+  T.equal(t, client.receive(64).data, "tick");
+  client.send("\x00\x01x");
+  T.equal(t, client.receive(64).data, "");
+  client.close();
+  server.stop();
+};
+
+/// An echo service over whole records, which replies with nothing to an empty frame.
+let echo: Service<Bytes, Bytes> = {
+  frame: whole,
+  decode: fn(raw: Bytes): Bytes { raw },
+  open: fn(_: Peer, _: Process<Bytes>): Session<Bytes, Bytes> {
+    {
+      packet: fn(raw: Bytes): Action { raw == "quiet" ? Action.Reply("") : Action.Reply(raw) },
+      message: fn(_: Bytes): Action { Action.Continue },
+    }
+  },
+};
+
+let testClients = fn(t: Test) {
+  let server = serveDtls("localhost", 0, echo, Dtls.server(cert, key));
+  let a = connect(server.port());
+  let b = connect(server.port());
+  b.send("from b");
+  a.send("from a");
+  T.equal(t, a.receive(64).data, "from a");
+  T.equal(t, b.receive(64).data, "from b");
+  // An empty reply sends nothing, and the session goes on.
+  a.send("quiet");
+  T.equal(t, a.receiveWithin(64, 100), null);
+  a.send("again");
+  T.equal(t, a.receive(64).data, "again");
+  a.close();
+  b.close();
+  server.stop();
+};
+
+/// A client that sends nothing for the time allowed loses its session.
+let testIdle = fn(t: Test) {
+  let server = serveDtls("localhost", 0, echo, Dtls.server(cert, key), 10000, 100);
+  let client = connect(server.port());
+  T.equal(t, client.receive(64).data, "");
+  client.close();
+  server.stop();
+};
+
+let testStop = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveDtls("localhost", 0, noting(Process.self(notes)), Dtls.server(cert, key));
+  let a = connect(server.port());
+  let b = connect(server.port());
+  notes.receive();
+  notes.receive();
+  T.equal(t, server.stop(), true);
+  T.equal(t, a.receive(64).data, "");
+  T.equal(t, b.receive(64).data, "");
+  a.close();
+  b.close();
+};
+
+let testBadIdle = fn(t: Test) {
+  T.throws(t, fn() {
+    serveDtls("localhost", 0, echo, Dtls.server(cert, key), 10000, 0);
+    null
+  });
+};
+
+/** A client service that hands each frame it receives to the test, sends each message on, and
+ * closes on `bye`.
+ * @param main  the test's process
+ * @return the service */
+let forwarding = fn(main: Process<Bytes>): Service<Bytes, Bytes> {
+  {
+    frame: whole,
+    decode: fn(raw: Bytes): Bytes { raw },
+    open: fn(_: Peer, _: Process<Bytes>): Session<Bytes, Bytes> {
+      {
+        packet: fn(raw: Bytes): Action {
+          main.send(raw);
+          Action.Continue
+        },
+        message: fn(value: Bytes): Action { value == "bye" ? Action.Close : Action.Reply(value) },
+      }
+    },
+  }
+};
+
+let testDial = fn(t: Test) {
+  let server = serveDtls("localhost", 0, echo, Dtls.server(cert, key));
+  let received = new Inbox<Bytes>();
+  let config = Dtls.client(cert);
+  let session = dialDtls("localhost", server.port(), forwarding(Process.self(received)), config);
+  session.send("hi");
+  T.equal(t, received.receive(), "hi");
+  // Close from a handler ends the session and its process.
+  session.send("bye");
+  session.join();
+  T.equal(t, session.send("late"), false);
+  server.stop();
+};
+
+/// A client whose server sends nothing for the time allowed ends its session, and only then.
+let testDialIdle = fn(t: Test) {
+  let server = serveDtls("localhost", 0, echo, Dtls.server(cert, key));
+  let received = new Inbox<Bytes>();
+  let client = forwarding(Process.self(received));
+  let started = Process.now();
+  let session = dialDtls("localhost", server.port(), client, Dtls.client(cert), 10000, 100);
+  session.join();
+  T.equal(t, Process.now() - started >= 100, true);
+  T.equal(t, session.send("late"), false);
+  server.stop();
+};
+
+/// A dial whose server never answers the handshake throws once the time allowed passes.
+let testDialFails = fn(t: Test) {
+  let received = new Inbox<Bytes>();
+  let client = forwarding(Process.self(received));
+  let silent = Udp.bind("127.0.0.1", 0);
+  let started = Process.now();
+  T.throws(t, fn() {
+    dialDtls("127.0.0.1", silent.port(), client, Dtls.client(cert), 100);
+    null
+  });
+  T.equal(t, Process.now() - started >= 100, true);
+  silent.close();
+};
+
+let testBadLimits = fn(t: Test) {
+  let received = new Inbox<Bytes>();
+  let client = forwarding(Process.self(received));
+  T.throws(t, fn() {
+    serveDtls("localhost", 0, echo, Dtls.server(cert, key), -1);
+    null
+  });
+  T.throws(t, fn() {
+    dialDtls("localhost", 1, client, Dtls.client(cert), -1);
+    null
+  });
+  T.throws(t, fn() {
+    dialDtls("localhost", 1, client, Dtls.client(cert), 100, 0);
+    null
+  });
+};

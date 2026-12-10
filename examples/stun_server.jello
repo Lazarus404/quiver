@@ -1,0 +1,56 @@
+package quiver.examples;
+
+/* A STUN Binding server over UDP and TCP, and over DTLS (RFC 7350) when given
+ * a PEM certificate chain and key. Run with an optional port (3478 by default),
+ * then query with jello-packet/examples/binding.jello over UDP or TCP. With
+ * `port certificates.pem key.pem`, DTLS is served on port 5349 too, except on
+ * Windows, where a DTLS server cannot run. It deliberately only answers Binding
+ * requests. */
+import type { Process } from std.concurrent.Process;
+import type { Inbox } from std.concurrent.Process;
+import { readText } from std.io.File;
+import std.net.Dtls as Dtls;
+import { frameLength } from packet.Stun;
+import { Class, decodeHeader, encodeHeader, HeaderResult, Method } from packet.Stun;
+import { serveDtls } from quiver.Dtls;
+import type { Peer, Service, Session } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+import { serveTcp } from quiver.Tcp;
+import { serveUdp } from quiver.Udp;
+
+let args = System.args;
+if ((args.len() != 0) && (args.len() != 1) && (args.len() != 3)) {
+  throw "usage: stun_server.jello [port [certificates.pem key.pem]]";
+}
+let port = args.len() == 0 ? 3478 : Integer.parse(List.head(args));
+
+let binding: Service<HeaderResult, Bytes> = {
+  frame: frameLength,
+  decode: decodeHeader,
+  open: fn(_: Peer, _: Process<Bytes>): Session<HeaderResult, Bytes> {
+    {
+      packet: fn(packet: HeaderResult): Action {
+        match (packet) {
+          Header(header) when (header.method == Method.Binding && header.class == Class.Request) => {
+            let reply = encodeHeader({ method: Method.Binding, class: Class.Success, length: 0,
+              tid: header.tid, rest: "", classicCookie: null }, "");
+            reply == null ? Action.Close : Action.Reply(reply as Bytes)
+          },
+          _ => Action.Close,
+        }
+      },
+      message: fn(_: Bytes): Action { Action.Continue },
+    }
+  },
+};
+
+let udp = serveUdp("127.0.0.1", port, binding);
+let tcp = serveTcp("127.0.0.1", port, binding);
+System.assert(udp.port() == tcp.port());
+if (args.len() == 3) {
+  let pem = List.tail(args);
+  let config = Dtls.server(readText(List.head(pem)), readText(List.head(List.tail(pem))));
+  serveDtls("127.0.0.1", 5349, binding, config);
+}
+let forever = new Inbox<I32>();
+forever.receive()

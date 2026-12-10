@@ -1,0 +1,124 @@
+package quiver;
+
+/** @file
+ * DTLS servers, whose every client has a socket and a process of its own, and clients. A server
+ * cannot run on Windows, where the shared sockets it needs cannot be bound; a client can. */
+
+import std.concurrent.Process as Process;
+import type { Inbox, Process } from std.concurrent.Process;
+import std.net.Dtls as Dtls;
+import type { Config } from std.net.Dtls;
+import std.net.Udp as Udp;
+import type { Socket } from std.net.Udp;
+import { Framer } from quiver.Framer;
+import type { Server, Service } from quiver.Sockets;
+import { Server, acceptEach, act, handleFrames } from quiver.Sockets;
+
+/** Runs one session, on either end, in the process that owns its socket: opens it, then receives
+ * until it ends, handling every whole frame in a record, in order, and each message as it comes. A
+ * partial frame left at the end of a record is dropped, since a frame never spans records.
+ * @param socket  the session's socket, its handshake done
+ * @param service  how the peer's records are framed, decoded and handled
+ * @param inbox  this process's inbox
+ * @param idleMs  how long the peer may send nothing before the session ends; no limit when null */
+let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>, ?idleMs: I32) {
+  let session = service.open({
+    host: socket.peerHost(),
+    port: socket.peerPort(),
+    localHost: socket.localHost(),
+    localPort: socket.port(),
+  }, Process.self(inbox));
+  // DTLS has no empty record to send, so an empty reply sends nothing.
+  let send = fn(data: Bytes) { if (data.len() > 0) { socket.send(data); } };
+  let heard = Process.now();
+  let open = true;
+
+  while (open) {
+    // -1 waits as long as it takes; once a limit has passed, the session ends unread.
+    let wait = match (idleMs) {
+      null => -1,
+      limit => limit - (Process.now() - heard),
+    };
+
+    match (idleMs != null && wait <= 0 ? null : socket.receiveOrWithin(inbox, 65536, wait)) {
+      null => { open = false; },
+      Datagram(record) => {
+        heard = Process.now();
+        if (record.data.len() == 0) {
+          open = false;
+        } else {
+          let framer = new Framer(service.frame);
+          framer.push(record.data);
+          open = handleFrames(framer, service, session, send);
+        }
+      },
+      Message(value) => { open = act(session.message(value), send); },
+    };
+  }
+  socket.close();
+};
+
+/** Starts a DTLS service. Its listener, bound shared, answers each client's first hello with a
+ * cookie and keeps nothing for it; a client that returns a valid one gets a socket of its own,
+ * connected to it, and a process of its own, in a scope that ends with the acceptor, which
+ * finishes the handshake there, so a slow handshake never stalls the acceptor and stopping the
+ * server ends every session. A failed accept is retried after a pause. A session ends when its
+ * client closes, sends nothing for IDLE_MS, as UDP never says a peer has gone, a handler asks to
+ * `Close`, a record is malformed or overflows the framer, or a handler throws; the error ends that
+ * session alone and is not reported. A `Reply` of no bytes sends nothing.
+ * @tparam P  the decoded packet
+ * @tparam M  the messages a session's process receives
+ * @param host  the address to bind, empty for every address
+ * @param port  the port to bind, 0 for any free one
+ * @param service  how each client's records are framed, decoded and handled
+ * @param config  the DTLS server configuration
+ * @param handshakeMs  how long a client's handshake may take before its socket is closed
+ * @param idleMs  how long a client may send nothing before its session ends
+ * @return the running server
+ * @throws Bytes saying what is wrong if `handshakeMs` or `idleMs` is less than 1, or the listener
+ *   cannot be bound, as on Windows */
+export let serveDtls<P, M> = fn(
+  host: Bytes, port: I32, service: Service<P, M>, config: Config, handshakeMs: I32 = 10000,
+  idleMs: I32 = 30000
+): Server {
+  if (handshakeMs < 1) { throw `serveDtls: handshakeMs must be at least 1, not ${handshakeMs}`; }
+  if (idleMs < 1) { throw `serveDtls: idleMs must be at least 1, not ${idleMs}`; }
+  let listener = Udp.bind(host, port, true);
+  let listeningPort = listener.port();
+  let acceptor = acceptEach<Socket, M>(fn(): Socket { Dtls.accept(listener, config) },
+    fn(socket: Socket, inbox: Inbox<M>) {
+      if (Dtls.handshakeWithin(socket, handshakeMs)) {
+        _runPeer(socket, service, inbox, idleMs);
+      }
+    });
+  new Server(acceptor, listeningPort)
+};
+
+/** Connects to a DTLS service and runs the session in a process of its own, the same loop a
+ * server's session runs. Connecting and the handshake happen before it returns, so a failure throws
+ * here. Sending the process an `M` reaches the session's message handler; once the session ends,
+ * the process has finished and `send` gives false.
+ * @tparam P  the decoded packet
+ * @tparam M  the messages the returned process receives
+ * @param host  the host to connect to, and the name the server's certificate must have
+ * @param port  the port to connect to
+ * @param service  how the server's records are framed, decoded and handled
+ * @param config  the DTLS client configuration
+ * @param timeoutMs  how long the handshake may take
+ * @param idleMs  how long the server may send nothing before the session ends; no limit when null
+ * @return the session's process
+ * @throws Bytes saying why if it cannot connect or handshake, or the time passes, or what is wrong
+ *   if `timeoutMs` or `idleMs` is less than 1 */
+export let dialDtls<P, M> = fn(
+  host: Bytes, port: I32, service: Service<P, M>, config: Config, timeoutMs: I32 = 10000,
+  ?idleMs: I32
+): Process<M> {
+  if (timeoutMs < 1) { throw `dialDtls: timeoutMs must be at least 1, not ${timeoutMs}`; }
+  if ((idleMs != null) && ((idleMs as I32) < 1)) {
+    throw `dialDtls: idleMs must be at least 1, not ${idleMs}`;
+  }
+  let connected = Dtls.connectWithin(host, port, config, timeoutMs);
+  if (connected == null) { throw `dialDtls: the handshake with ${host}:${port} timed out`; }
+  let socket = connected as Socket;
+  Process.spawn<M>(fn(inbox: Inbox<M>) { _runPeer(socket, service, inbox, idleMs); })
+};

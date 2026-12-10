@@ -12,6 +12,8 @@ A `quiver.Sockets.Service<P, M>` is what a server or client does with each conne
 - `decode` turns a frame into a packet `P`. It is total: it never throws, so a malformed packet is a case of `P`, such as jello-packet's `HeaderResult`, and the session decides what it means.
 - `open(peer, process)` opens the connection's `Session<P, M>`, given the `Peer` (`host`, `port`, `localHost`, `localPort`) and the handle of the process the session runs in. Any process can send that handle an `M`.
 
+`quiver.Sockets.acceptEach(accept, start)` is the acceptor the stream and DTLS servers share: a process that calls `accept` for each connection, starts it with `start` in a process of its own, in a scope that ends with the acceptor, and waits out a failed accept rather than ending. A server over another transport can use it too.
+
 A session's `packet` handler gets each packet in the order the peer sent them, and its `message` handler each `M` sent to the session. Each returns an `Action`: `Continue`, `Reply(data)` to send `data` to the peer first, or `Close`.
 
 ```jello
@@ -68,6 +70,12 @@ framer.next();  // null
 
 `quiver.Udp.serveUdp(host, port, service, readers = 1, idleMs = 30000, maxSessions = 10000)` runs the same `Service` over UDP. Each reader process owns one socket; more than one binds shared sockets on the port, which Linux spreads peers across and BSD and macOS may not. A peer's session opens on its first datagram, every whole frame in a datagram is handled in order, and a `Reply` goes back to that peer. The process handle a session is given reaches that session alone. A session ends when its handler asks to `Close`, its datagram is malformed or its handler throws, which leaves the other peers' sessions running, or when its peer has been silent for `idleMs`. An error that ends a session is not reported. Each reader keeps at most `maxSessions` sessions and drops a new peer's datagrams while it has that many. An empty datagram is a frame when the service frames with `whole`.
 
+## DTLS servers
+
+`quiver.Dtls.serveDtls(host, port, service, config, handshakeMs = 10000, idleMs = 30000)` runs the same `Service` over DTLS, given a `std.net.Dtls` server configuration. Its listener, bound shared, answers each client's first hello with a cookie and keeps nothing for it; a client that returns a valid one gets a socket connected to it and a process of its own, which finishes the handshake within `handshakeMs` and then runs the session as a TCP connection's runs. Every whole frame in a record is handled in order, and each `Reply` is a record of its own; one of no bytes sends nothing, since DTLS has no empty record. A session ends when its client closes, sends nothing for `idleMs`, since UDP never says a peer has gone, a handler asks to `Close`, or a record is malformed or a handler throws, which is not reported. A DTLS server cannot run on Windows, where the shared sockets it needs cannot be bound; `serveDtls` throws there.
+
+`quiver.Dtls.dialDtls(host, port, service, config, timeoutMs = 10000, ?idleMs)` is the client side: it connects and runs the handshake within `timeoutMs`, throwing if either fails, then runs the same session loop in a process of its own and returns that process, as `quiver.Tcp.dial` does. Its session ends when the server sends nothing for `idleMs`, or never for that reason when it is null. Clients work on Windows too.
+
 ## Install
 
 Simply add the following in your project's `jello.json`:
@@ -76,7 +84,7 @@ Simply add the following in your project's `jello.json`:
 "dependencies": { "quiver": "0.1.0" }
 ```
 
-Its modules are under `quiver`: `quiver.Framer`, `quiver.Sockets`, `quiver.Tcp`, `quiver.Udp` and `quiver.Meta`, whose `version()` gives `"0.1.0"`.
+Its modules are under `quiver`: `quiver.Framer`, `quiver.Sockets`, `quiver.Tcp`, `quiver.Udp`, `quiver.Dtls` and `quiver.Meta`, whose `version()` gives `"0.1.0"`.
 
 ## Development
 
@@ -84,7 +92,22 @@ Its modules are under `quiver`: `quiver.Framer`, `quiver.Sockets`, `quiver.Tcp`,
 ./test.sh       # runs the tests; -v and --run NAME go to the test binary
 ```
 
-Requires Jello `0.2.1` or above.
+Requires Jello `0.2.3` or above.
+
+## Example and Benchmarks
+
+`examples/stun_server.jello` serves loopback STUN Binding requests over UDP and TCP on one
+`Service`, using `packet.Stun.frameLength`, `decodeHeader`, and `encodeHeader`, and over DTLS on
+port 5349 (RFC 7350) when given a PEM certificate chain and key. quiver itself does not depend on
+jello-packet, so the example takes it from a sibling checkout:
+
+```sh
+jelloc run --path src --path ../jello-packet/src examples/stun_server.jello 3478 cert.pem key.pem
+```
+
+`./bench.sh` runs quiver's TCP and UDP echo workloads. Compare their `ms=N` output with the raw
+`std.net` counterparts in `jello-lang/tests/bench/concurrency/jello/` on the same machine and
+scheduler count; results are intentionally not checked in because they are machine-dependent.
 
 ## Licence
 

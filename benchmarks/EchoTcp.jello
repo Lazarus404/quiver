@@ -1,0 +1,56 @@
+package quiver.benchmarks;
+
+// The raw std.net echo_tcp workload, with its server swapped for quiver's TCP connection loop.
+import std.concurrent.Process as Process;
+import type { Inbox, Process } from std.concurrent.Process;
+import std.net.Tcp as Tcp;
+import type { Frame } from quiver.Framer;
+import type { Peer, Service, Session } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+import { serveTcp } from quiver.Tcp;
+
+let C = 50;
+let K = 2000;
+let message = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+// Fixed 64-byte frames, so the bytes on the wire match the raw workload's.
+let fixed: Frame = fn(buffered: Bytes): I32 { buffered.len() >= 64 ? 64 : 0 };
+
+let service: Service<Bytes, Bytes> = {
+  frame: fixed, decode: fn(raw: Bytes): Bytes { raw },
+  open: fn(_: Peer, _: Process<Bytes>): Session<Bytes, Bytes> {
+    { packet: fn(raw: Bytes): Action { Action.Reply(raw) }, message: fn(_: Bytes): Action { Action.Continue } }
+  },
+};
+
+let run = fn(): Bytes {
+  let server = serveTcp("127.0.0.1", 0, service);
+  let done = new Inbox<I32>();
+  let main = Process.self(done);
+  let start = Process.now();
+  let i = 0;
+  while (i < C) {
+    Process.spawn<I32>(fn(_: Inbox<I32>) {
+      let s = Tcp.connect("127.0.0.1", server.port());
+      let right = 0;
+      let k = 0;
+      while (k < K) {
+        s.write(message);
+        let got = s.read(64);
+        while (got.len() < 64) { got = got + s.read(64 - got.len()); }
+        if (got == message) { right++; }
+        k++;
+      }
+      s.close();
+      main.send(right);
+    });
+    i++;
+  }
+  let total = 0;
+  i = 0;
+  while (i < C) { total += done.receive(); i++; }
+  server.stop();
+  System.assert(total == C * K);
+  "ms=" + Std.string(Process.now() - start)
+};
+run()

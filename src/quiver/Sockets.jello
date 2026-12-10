@@ -4,7 +4,8 @@ package quiver;
  * The types a socket service is made of: how its stream is framed, how a frame is decoded, the
  * per-connection session that handles packets and messages, and the handle of a running service. */
 
-import type { Process } from std.concurrent.Process;
+import std.concurrent.Process as Process;
+import type { Inbox, Process, Scope } from std.concurrent.Process;
 import type { Frame, Framer } from quiver.Framer;
 
 /** What a packet or message handler asks its connection loop to do next: `Continue` reading,
@@ -84,6 +85,33 @@ export let handleFrames<P, M> = fn(
     raw = open ? framer.next() : null;
   }
   open
+};
+
+/// How long an acceptor waits after a failed accept before it tries again.
+let _RETRY_MS = 100;
+
+/** Starts an acceptor: a process that takes each connection `accept` gives and starts it in a
+ * process of its own, in a scope that ends with the acceptor, so stopping the acceptor ends every
+ * connection. A failed accept, as when the process runs out of descriptors, is waited out rather
+ * than ending the acceptor.
+ * @tparam T  what `accept` gives for a connection
+ * @tparam M  the messages a connection's process receives
+ * @param accept  waits for the next connection
+ * @param start  runs a connection, in its own process, given that process's inbox
+ * @return the acceptor's process */
+export let acceptEach<T, M> = fn(accept: () -> T, start: (T, Inbox<M>) -> Void): Process<I32> {
+  Process.spawn<I32>(fn(_: Inbox<I32>) {
+    Process.scoped(fn(scope: Scope) {
+      while (true) {
+        match (try { accept() } catch (_) { null }) {
+          null => Process.sleep(_RETRY_MS),
+          accepted => {
+            Process.spawnIn<M>(scope, fn(inbox: Inbox<M>) { start(accepted, inbox); });
+          },
+        };
+      }
+    });
+  })
 };
 
 /// A running service. Stopping it ends the process that owns its sockets, and every session.
