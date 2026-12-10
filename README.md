@@ -4,6 +4,40 @@ A socket layer for Jello, after xsockets; a transport moves bytes, a framer deci
 
 **Version:** 0.1.0
 
+## Services
+
+A `quiver.Sockets.Service<P, M>` is what a server or client does with each connection, whatever the transport:
+
+- `frame` finds the frames in the stream (see Framing).
+- `decode` turns a frame into a packet `P`. It is total: it never throws, so a malformed packet is a case of `P`, such as jello-packet's `HeaderResult`, and the session decides what it means.
+- `open(peer, process)` opens the connection's `Session<P, M>`, given the `Peer` (`host`, `port`, `localHost`, `localPort`) and the handle of the process the session runs in. Any process can send that handle an `M`.
+
+A session's `packet` handler gets each packet in the order the peer sent them, and its `message` handler each `M` sent to the session. Each returns an `Action`: `Continue`, `Reply(data)` to send `data` to the peer first, or `Close`.
+
+```jello
+import type { Process } from std.concurrent.Process;
+import { lengthPrefixed } from quiver.Framer;
+import type { Peer, Service, Session } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+import { serveTcp } from quiver.Tcp;
+
+// Echoes each length-prefixed frame back to its sender.
+let echo: Service<Bytes, Bytes> = {
+  frame: lengthPrefixed(2),
+  decode: fn(frame: Bytes): Bytes { frame },
+  open: fn(peer: Peer, self: Process<Bytes>): Session<Bytes, Bytes> {
+    {
+      packet: fn(frame: Bytes): Action { Action.Reply(frame) },
+      message: fn(_: Bytes): Action { Action.Close },
+    }
+  },
+};
+
+let server = serveTcp("127.0.0.1", 0, echo);
+server.port();  // the port chosen
+server.stop();
+```
+
 ## Framing
 
 `quiver.Framer` splits the chunks a stream delivers into frames. A `Frame` is a function over the buffered bytes that gives the first frame's length, `0` while more bytes are needed to tell, or a negative value for malformed bytes. A frame may give its length as soon as its header is known, before its body has arrived, so a frame spread over many reads is joined once, when its last bytes come.
@@ -36,14 +70,13 @@ framer.next();  // null
 
 ## Install
 
-The package is not published yet. Use it from a checkout, through `package_paths` in your project's `jello.json`:
+Simply add the following in your project's `jello.json`:
 
 ```json
-"dependencies": { "quiver": "0.1.0" },
-"package_paths": ["path/to/the/directory/holding/quiver"]
+"dependencies": { "quiver": "0.1.0" }
 ```
 
-Its modules are under `quiver`: `quiver.Framer`, `quiver.Sockets`, `quiver.Tcp`, `quiver.Udp` and `quiver.Meta`.
+Its modules are under `quiver`: `quiver.Framer`, `quiver.Sockets`, `quiver.Tcp`, `quiver.Udp` and `quiver.Meta`, whose `version()` gives `"0.1.0"`.
 
 ## Development
 
@@ -52,3 +85,7 @@ Its modules are under `quiver`: `quiver.Framer`, `quiver.Sockets`, `quiver.Tcp`,
 ```
 
 Requires Jello `0.2.1` or above.
+
+## Licence
+
+quiver is under the BSD 3-Clause licence.
