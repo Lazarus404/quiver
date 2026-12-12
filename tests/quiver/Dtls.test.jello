@@ -104,6 +104,29 @@ let testIdle = fn(t: Test) {
   server.stop();
 };
 
+/** A session handed messages stays open while its client sends nothing, and ends once the
+ * messages stop. */
+let testMessagesKeepSessionOpen = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveDtls(
+    "localhost", 0, noting(Process.self(notes)), Dtls.server(cert, key), 10000, 100
+  );
+  let client = connect(server.port());
+  let session = match (notes.receive()) { Opened(_, process) => process };
+  let i = 0;
+
+  while (i < 10) {
+    Process.sleep(40);
+    T.equal(t, session.send("tick"), true);
+    T.equal(t, client.receive(64).data, "tick");
+    i++;
+  }
+  T.equal(t, client.receive(64).data, "");
+  T.equal(t, session.send("late"), false);
+  client.close();
+  server.stop();
+};
+
 let testStop = fn(t: Test) {
   let notes = new Inbox<Note>();
   let server = serveDtls("localhost", 0, noting(Process.self(notes)), Dtls.server(cert, key));

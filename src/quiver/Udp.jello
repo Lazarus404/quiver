@@ -25,7 +25,8 @@ typedef _Entry<P, M> = {
   let session: Session<P, M>;
   /// The process that forwards the session's messages to the reader.
   let forwarder: Process<M>;
-  /// When the peer last sent a datagram, as `Process.now` gives it.
+  /** When the peer last sent a datagram or the session was last handed a message, as
+   * `Process.now` gives it. */
   let seen: I64;
 };
 
@@ -104,10 +105,10 @@ let _datagram<P, M> = fn(
   handleFrames(framer, service, entry.session, send)
 };
 
-/** Ends every session whose peer has sent nothing for IDLE_MS.
+/** Ends every session that has heard nothing from its peer and been handed no message for IDLE_MS.
  * @param sessions  the reader's sessions
  * @param now  the time, as `Process.now` gives it
- * @param idleMs  how long a peer may stay silent */
+ * @param idleMs  how long a session may stay idle */
 let _sweep<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, now: I64, idleMs: I32) {
   let stale = Array.new<Address>(0);
 
@@ -120,11 +121,12 @@ let _sweep<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, now: I64, idleMs
 /** Serves one socket until stopped. Each peer gets a session, made on its first datagram, and a
  * forwarder process whose handle the session is given, so a message sent to it reaches that
  * session alone. A peer whose datagram is malformed, whose handler throws, or whose reply cannot
- * be sent loses its session, unreported; the others keep theirs. Idle sessions are swept at least
- * every IDLE_MS, busy or not.
+ * be sent loses its session, unreported; the others keep theirs. A session is idle while its peer
+ * sends nothing and it is handed no message, so one that only sends to its peer stays open. Idle
+ * sessions are swept at least every IDLE_MS, busy or not.
  * @param socket  the socket, which this process owns
  * @param service  the service
- * @param idleMs  how long a peer may stay silent before its session ends
+ * @param idleMs  how long a session may stay idle before it ends
  * @param maxSessions  the most sessions this reader keeps
  * @param inbox  this process's inbox, where forwarders hand over messages */
 let _serveReader<P, M> = fn(
@@ -164,6 +166,7 @@ let _serveReader<P, M> = fn(
         Message(ToPeer(address, id, value)) => match (sessions.get(address)) {
           null => null,
           entry => if (entry.id != id) { null } else {
+            entry.seen = now;
             let send = fn(reply: Bytes) { socket.sendTo(reply, address); };
             let open = try { act(entry.session.message(value), send) } catch (_) { false };
             open ? null : address
@@ -189,7 +192,8 @@ let _serveReader<P, M> = fn(
  * @param port  the port to bind, 0 for any free one
  * @param service  how each datagram is framed, decoded and handled
  * @param readers  how many sockets serve the port
- * @param idleMs  how long a peer may stay silent before its session ends
+ * @param idleMs  how long a session may go without a datagram from its peer or a message before
+ *   it ends
  * @param maxSessions  the most sessions each reader keeps; a datagram from a new peer is dropped
  *   while its reader has that many
  * @return the running server

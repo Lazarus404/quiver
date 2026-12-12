@@ -150,6 +150,28 @@ let testSweepUnderTraffic = fn(t: Test) {
   server.stop();
 };
 
+/** A session handed messages stays open while its peer sends nothing, as one that only relays
+ * to its peer must, and is swept once the messages stop. */
+let testMessagesKeepSessionOpen = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole), 1, 100);
+  let client = Udp.bind("127.0.0.1", 0);
+  T.equal(t, ask(client, server.port(), "hello"), "hello");
+  let (_, session) = opened(notes);
+  let i = 0;
+
+  while (i < 10) {
+    Process.sleep(40);
+    T.equal(t, session.send("tick"), true);
+    T.equal(t, client.receive(64).data, "tick");
+    i++;
+  }
+  T.isTrue(t, session.joinWithin(1000) != null);
+  T.equal(t, client.receiveWithin(64, 100), null);
+  client.close();
+  server.stop();
+};
+
 /** Shared readers serve the same port, each peer keeping its session. Linux spreads the peers
  * among the readers; BSD and macOS may give one of them every peer. */
 let testReaders = fn(t: Test) {
