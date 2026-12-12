@@ -26,7 +26,7 @@ typedef _Entry<P, M> = {
   /// The process that forwards the session's messages to the reader.
   let forwarder: Process<M>;
   /// When the peer last sent a datagram, as `Process.now` gives it.
-  let seen: I32;
+  let seen: I64;
 };
 
 /// How long a reader waits after a failed receive before it tries again.
@@ -62,7 +62,7 @@ let _end<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, address: Address) 
  * @throws whatever the framer or a handler throws */
 let _datagram<P, M> = fn(
   socket: Socket, service: Service<P, M>, sessions: HashMap<Address, _Entry<P, M>>,
-  address: Address, data: Bytes, scope: Scope, reader: Process<_Routed<M>>, now: I32, id: I32,
+  address: Address, data: Bytes, scope: Scope, reader: Process<_Routed<M>>, now: I64, id: I32,
   maxSessions: I32
 ): Bool {
   let known = sessions.get(address);
@@ -108,11 +108,11 @@ let _datagram<P, M> = fn(
  * @param sessions  the reader's sessions
  * @param now  the time, as `Process.now` gives it
  * @param idleMs  how long a peer may stay silent */
-let _sweep<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, now: I32, idleMs: I32) {
+let _sweep<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, now: I64, idleMs: I32) {
   let stale = Array.new<Address>(0);
 
   for (address, entry in sessions) {
-    if (now - entry.seen >= idleMs) { stale.push(address); }
+    if (now - entry.seen >= idleMs as I64) { stale.push(address); }
   }
   for (address in stale) { _end(sessions, address); }
 };
@@ -160,6 +160,7 @@ let _serveReader<P, M> = fn(
           } catch (_) { false };
           open ? null : address
         },
+        Unreachable(_) => null,
         Message(ToPeer(address, id, value)) => match (sessions.get(address)) {
           null => null,
           entry => if (entry.id != id) { null } else {
@@ -171,7 +172,7 @@ let _serveReader<P, M> = fn(
       };
       if (ended != null) { _end(sessions, ended as Address); }
 
-      if (now - swept >= idleMs) {
+      if (now - swept >= idleMs as I64) {
         _sweep(sessions, now, idleMs);
         swept = now;
       }

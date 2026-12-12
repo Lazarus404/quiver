@@ -36,11 +36,11 @@ let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>,
   while (open) {
     // -1 waits as long as it takes; once a limit has passed, the session ends unread.
     let wait = match (idleMs) {
-      null => -1,
-      limit => limit - (Process.now() - heard),
+      null => -1 as I64,
+      limit => (limit as I64) - (Process.now() - heard),
     };
 
-    match (idleMs != null && wait <= 0 ? null : socket.receiveOrWithin(inbox, 65536, wait)) {
+    match (idleMs != null && wait <= 0 ? null : socket.receiveOrWithin(inbox, 65536, wait as I32)) {
       null => { open = false; },
       Datagram(record) => {
         heard = Process.now();
@@ -52,6 +52,7 @@ let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>,
           open = handleFrames(framer, service, session, send);
         }
       },
+      Unreachable(_) => {},
       Message(value) => { open = act(session.message(value), send); },
     };
   }
