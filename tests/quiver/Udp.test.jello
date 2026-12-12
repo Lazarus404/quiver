@@ -36,11 +36,26 @@ let echo = fn(main: Process<Note>, frame: (Bytes) -> I32): Service<Bytes, Bytes>
   }
 };
 
-/** Waits for the next session opened.
+/** Waits for the next session opened, which should be a peer's.
  * @param notes  the test's inbox
- * @return the port of its peer, and the process that reaches it */
-let opened = fn(notes: Inbox<Note>): Tuple<I32, Process<Bytes>> {
-  match (notes.receive()) { Opened(port, process) => (port, process) }
+ * @param port  the peer's port
+ * @return the process that reaches its session, or null when none opens within a second or the
+ *   one that opens is another peer's */
+let opened = fn(notes: Inbox<Note>, port: I32): ?Process<Bytes> {
+  match (notes.receiveWithin(1000)) {
+    null => null,
+    Opened(peer, process) => peer == port ? process : null,
+  }
+};
+
+/** Gives the next datagram's bytes.
+ * @param socket  the client
+ * @return them, or null when none comes within a second */
+let reply = fn(socket: Socket): ?Bytes {
+  match (socket.receiveWithin(64, 1000)) {
+    null => null,
+    datagram => datagram.data,
+  }
 };
 
 /** Sends a datagram and gives the reply.
@@ -50,11 +65,7 @@ let opened = fn(notes: Inbox<Note>): Tuple<I32, Process<Bytes>> {
  * @return the reply's bytes, or null when none comes within a second */
 let ask = fn(socket: Socket, port: I32, data: Bytes): ?Bytes {
   socket.sendToHost(data, "127.0.0.1", port);
-
-  match (socket.receiveWithin(64, 1000)) {
-    null => null,
-    datagram => datagram.data,
-  }
+  reply(socket)
 };
 
 let testUdp = fn(t: Test) {
@@ -62,14 +73,14 @@ let testUdp = fn(t: Test) {
   let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole));
   let client = Udp.bind("127.0.0.1", 0);
   T.equal(t, ask(client, server.port(), "ping"), "ping");
-  let (_, session) = opened(notes);
+  let session = opened(notes, client.port()) as Process<Bytes>;
   session.send("tick");
   T.equal(t, client.receive(64).data, "tick");
   client.sendToHost("close", "127.0.0.1", server.port());
   T.equal(t, client.receiveWithin(64, 50), null);
   // A closed session opens again on the peer's next datagram.
   T.equal(t, ask(client, server.port(), "again"), "again");
-  opened(notes);
+  T.isTrue(t, opened(notes, client.port()) != null);
   client.close();
   T.equal(t, server.stop(), true);
 };
@@ -81,10 +92,9 @@ let testMessagesReachTheirPeer = fn(t: Test) {
   let a = Udp.bind("127.0.0.1", 0);
   let b = Udp.bind("127.0.0.1", 0);
   T.equal(t, ask(a, server.port(), "a"), "a");
-  let (aPort, aSession) = opened(notes);
+  let aSession = opened(notes, a.port()) as Process<Bytes>;
   T.equal(t, ask(b, server.port(), "b"), "b");
-  opened(notes);
-  T.equal(t, aPort, a.port());
+  T.isTrue(t, opened(notes, b.port()) != null);
   aSession.send("for a");
   T.equal(t, a.receive(64).data, "for a");
   T.equal(t, b.receiveWithin(64, 100), null);
@@ -113,12 +123,12 @@ let testBadPeer = fn(t: Test) {
   let good = Udp.bind("127.0.0.1", 0);
   let bad = Udp.bind("127.0.0.1", 0);
   T.equal(t, ask(good, server.port(), "\x02g"), "\x02g");
-  opened(notes);
+  T.isTrue(t, opened(notes, good.port()) != null);
   bad.sendToHost("\x00", "127.0.0.1", server.port());
-  opened(notes);
+  T.isTrue(t, opened(notes, bad.port()) != null);
   T.equal(t, ask(good, server.port(), "\x02h"), "\x02h");
   bad.sendToHost("\x05boom", "127.0.0.1", server.port());
-  opened(notes);
+  T.isTrue(t, opened(notes, bad.port()) != null);
   T.equal(t, ask(good, server.port(), "\x02i"), "\x02i");
   good.close();
   bad.close();
@@ -132,9 +142,9 @@ let testSweepUnderTraffic = fn(t: Test) {
   let quiet = Udp.bind("127.0.0.1", 0);
   let busy = Udp.bind("127.0.0.1", 0);
   T.equal(t, ask(quiet, server.port(), "hello"), "hello");
-  let (_, quietSession) = opened(notes);
+  let quietSession = opened(notes, quiet.port()) as Process<Bytes>;
   T.equal(t, ask(busy, server.port(), "0"), "0");
-  opened(notes);
+  T.isTrue(t, opened(notes, busy.port()) != null);
   let i = 0;
 
   while (i < 20) {
@@ -157,13 +167,13 @@ let testMessagesKeepSessionOpen = fn(t: Test) {
   let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole), 1, 100);
   let client = Udp.bind("127.0.0.1", 0);
   T.equal(t, ask(client, server.port(), "hello"), "hello");
-  let (_, session) = opened(notes);
+  let session = opened(notes, client.port()) as Process<Bytes>;
   let i = 0;
 
   while (i < 10) {
     Process.sleep(40);
     T.equal(t, session.send("tick"), true);
-    T.equal(t, client.receive(64).data, "tick");
+    T.equal(t, reply(client), "tick");
     i++;
   }
   T.isTrue(t, session.joinWithin(1000) != null);
@@ -230,7 +240,7 @@ let testStop = fn(t: Test) {
   let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole));
   let client = Udp.bind("127.0.0.1", 0);
   T.equal(t, ask(client, server.port(), "ping"), "ping");
-  let (_, session) = opened(notes);
+  let session = opened(notes, client.port()) as Process<Bytes>;
   T.equal(t, server.stop(), true);
   session.join();
   T.equal(t, session.send("late"), false);

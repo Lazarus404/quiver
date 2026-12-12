@@ -202,7 +202,7 @@ let _serveReader<P, M> = fn(
 export let serveUdp<P, M> = fn(
   host: Bytes, port: I32, service: Service<P, M>, readers: I32 = 1, idleMs: I32 = 30000,
   maxSessions: I32 = 10000
-): Server {
+): Server<I32> {
   if (readers < 1) { throw `serveUdp: readers must be at least 1, not ${readers}`; }
   if (idleMs < 1) { throw `serveUdp: idleMs must be at least 1, not ${idleMs}`; }
   if (maxSessions < 1) { throw `serveUdp: maxSessions must be at least 1, not ${maxSessions}`; }
@@ -222,7 +222,8 @@ export let serveUdp<P, M> = fn(
           _serveReader(socket, service, idleMs, maxSessions, mail);
         });
       }
-      inbox.receive();
+      // It has nothing to reconfigure, so it waits out what it is sent until it is stopped.
+      while (true) { inbox.receive(); }
     });
   });
   new Server(server, listeningPort)

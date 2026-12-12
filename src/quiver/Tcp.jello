@@ -9,6 +9,7 @@ import std.net.Tcp as Tcp;
 import type { Stream } from std.net.Tcp;
 import std.net.Tls as Tls;
 import type { Config } from std.net.Tls;
+import std.net.Wait as Wait;
 import { Framer } from quiver.Framer;
 import type { Server, Service } from quiver.Sockets;
 import { Server, acceptEach, act, handleFrames } from quiver.Sockets;
@@ -51,7 +52,7 @@ let _runConnection<P, M> = fn(connection: Stream, service: Service<P, M>, inbox:
  * and stopping the server ends every connection. A failed accept, as when the process runs out
  * of descriptors, is retried after a pause. A connection ends when its peer closes, a handler asks
  * to `Close`, its stream is malformed or overflows its framer, or a handler throws; the error ends
- * that connection alone and is not reported.
+ * that connection alone and is not reported. A plain TCP server ignores `Server.reconfigure`.
  * @tparam P  the decoded packet
  * @tparam M  the messages a connection's process receives
  * @param host  the address to listen on, empty for every address
@@ -64,15 +65,16 @@ let _runConnection<P, M> = fn(connection: Stream, service: Service<P, M>, inbox:
  * @throws Bytes saying why if the listener cannot be made */
 export let serveTcp<P, M> = fn(
   host: Bytes, port: I32, service: Service<P, M>, ?tls: Config, ?handshakeMs: I32
-): Server {
+): Server<Config> {
   let limit = handshakeMs ?? 10000;
   let listener = Tcp.listen(host, port);
   let listeningPort = listener.port();
-  let acceptor = acceptEach<Stream, M>(fn(): Stream { listener.accept() },
-    fn(stream: Stream, inbox: Inbox<M>) {
-      let secured = tls == null ? stream : Tls.secureServerWithin(stream, tls as Config, limit);
+  let acceptor = acceptEach<Stream, M, Config>(Wait.listener(listener),
+    fn(_: ?Config): ?Stream { listener.acceptWithin(0) },
+    fn(stream: Stream, config: ?Config, inbox: Inbox<M>) {
+      let secured = tls == null ? stream : Tls.secureServerWithin(stream, config as Config, limit);
       if (secured != null) { _runConnection(secured as Stream, service, inbox); }
-    });
+    }, tls);
   new Server(acceptor, listeningPort)
 };
 

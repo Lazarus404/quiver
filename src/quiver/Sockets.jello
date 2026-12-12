@@ -6,6 +6,8 @@ package quiver;
 
 import std.concurrent.Process as Process;
 import type { Inbox, Process, Scope } from std.concurrent.Process;
+import type { Source } from std.net.Wait;
+import std.net.Wait as Wait;
 import type { Frame, Framer } from quiver.Framer;
 
 /** What a packet or message handler asks its connection loop to do next: `Continue` reading,
@@ -90,43 +92,80 @@ export let handleFrames<P, M> = fn(
 /// How long an acceptor waits after a failed accept before it tries again.
 let _RETRY_MS = 100;
 
-/** Starts an acceptor: a process that takes each connection `accept` gives and starts it in a
+/** Starts an acceptor: a process that takes each connection from a listener and starts it in a
  * process of its own, in a scope that ends with the acceptor, so stopping the acceptor ends every
- * connection. A failed accept, as when the process runs out of descriptors, is waited out rather
- * than ending the acceptor.
+ * connection. The acceptor's messages are new configurations, each given to the connections it
+ * accepts from then on, so those already open keep theirs. A failed accept, as when the process
+ * runs out of descriptors, is waited out rather than ending the acceptor.
  * @tparam T  what `accept` gives for a connection
  * @tparam M  the messages a connection's process receives
- * @param accept  waits for the next connection
- * @param start  runs a connection, in its own process, given that process's inbox
+ * @tparam C  a configuration
+ * @param source  the listener, to wait on
+ * @param accept  takes a connection the listener holds, given the configuration, without waiting;
+ *   null when it holds none
+ * @param start  runs a connection, in its own process, given the configuration it was accepted
+ *   with and that process's inbox
+ * @param config  the configuration to start with, or null for none
  * @return the acceptor's process */
-export let acceptEach<T, M> = fn(accept: () -> T, start: (T, Inbox<M>) -> Void): Process<I32> {
-  Process.spawn<I32>(fn(_: Inbox<I32>) {
+export let acceptEach<T, M, C> = fn(
+  source: Source, accept: (Null<C>) -> Null<T>, start: (T, Null<C>, Inbox<M>) -> Void, ?config: C
+): Process<C> {
+  Process.spawn<C>(fn(inbox: Inbox<C>) {
     Process.scoped(fn(scope: Scope) {
+      let current = config;
+      let sources = [source];
+
       while (true) {
-        match (try { accept() } catch (_) { null }) {
-          null => Process.sleep(_RETRY_MS),
-          accepted => {
-            Process.spawnIn<M>(scope, fn(inbox: Inbox<M>) { start(accepted, inbox); });
+        match (Wait.any(sources, inbox)) {
+          Message(next) => { current = next; },
+          Socket(_) => {
+            let more = true;
+
+            // Takes every connection waiting, each with the configuration current as it is taken.
+            while (more) {
+              /* A configuration sent before a connection arrived is the one it gets, though it
+               * came after the inbox was looked at. */
+              let next = inbox.tryReceive();
+
+              while (next != null) {
+                current = next;
+                next = inbox.tryReceive();
+              }
+
+              let accepted = try { accept(current) } catch (_) {
+                Process.sleep(_RETRY_MS);
+                null
+              };
+              let given = current;
+              more = accepted != null;
+
+              if (more) {
+                Process.spawnIn<M>(scope, fn(mail: Inbox<M>) { start(accepted as T, given, mail); });
+              }
+            }
           },
+          _ => {},
         };
       }
     });
   })
 };
 
-/// A running service. Stopping it ends the process that owns its sockets, and every session.
-export typedef Server = {
+/** A running service. Stopping it ends the process that owns its sockets, and every session.
+ * @tparam C  the configuration it can be given while it runs; a stand-in for one with none to
+ *   change, such as UDP */
+export typedef Server<C> = {
   /// The process that owns the service's sockets and the scope its sessions run in.
-  let process: Process<I32>;
+  let process: Process<C>;
   /// The port the service is bound to.
   let listeningPort: I32;
 };
 
-export prototype Server {
+export prototype Server<C> {
   /** Wraps a running service.
    * @param process  the process that owns its sockets
    * @param listeningPort  the port it is bound to */
-  init(process: Process<I32>, listeningPort: I32) {
+  init(process: Process<C>, listeningPort: I32) {
     this.process = process;
     this.listeningPort = listeningPort;
   };
@@ -138,4 +177,11 @@ export prototype Server {
   /** Stops the service: its sockets close and every session ends.
    * @return whether it was still running */
   stop(): Bool { this.process.stop() };
+
+  /** Gives the service a new configuration, such as a renewed certificate, for the connections it
+   * accepts from now on; those already open keep theirs. One with none to change, such as plain
+   * TCP or UDP, ignores it.
+   * @param config  the new configuration, a server's, as `Tls.server` or `Dtls.server` makes
+   * @return whether the service was still running */
+  reconfigure(config: C): Bool { this.process.send(config) };
 };

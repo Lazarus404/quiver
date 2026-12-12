@@ -10,6 +10,7 @@ import std.net.Dtls as Dtls;
 import type { Config } from std.net.Dtls;
 import std.net.Udp as Udp;
 import type { Socket } from std.net.Udp;
+import std.net.Wait as Wait;
 import { Framer } from quiver.Framer;
 import type { Server, Service } from quiver.Sockets;
 import { Server, acceptEach, act, handleFrames } from quiver.Sockets;
@@ -45,6 +46,7 @@ let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>,
       null => { open = false; },
       Datagram(record) => {
         heard = Process.now();
+
         if (record.data.len() == 0) {
           open = false;
         } else {
@@ -68,10 +70,10 @@ let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>,
  * connected to it, and a process of its own, in a scope that ends with the acceptor, which
  * finishes the handshake there, so a slow handshake never stalls the acceptor and stopping the
  * server ends every session. A failed accept is retried after a pause. A session ends when its
- * client closes, when for IDLE_MS its client sends nothing and it is handed no message, as UDP never
- * says a peer has gone, when a handler asks to `Close`, or when a record is malformed or overflows
- * the framer, or a handler throws; the error ends that session alone and is not reported. A `Reply`
- * of no bytes sends nothing.
+ * client closes, when for IDLE_MS its client sends nothing and it is handed no message, as UDP
+ * never says a peer has gone, when a handler asks to `Close`, or when a record is malformed or
+ * overflows the framer, or a handler throws; the error ends that session alone and is not
+ * reported. A `Reply` of no bytes sends nothing.
  * @tparam P  the decoded packet
  * @tparam M  the messages a session's process receives
  * @param host  the address to bind, empty for every address
@@ -87,17 +89,18 @@ let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>,
 export let serveDtls<P, M> = fn(
   host: Bytes, port: I32, service: Service<P, M>, config: Config, handshakeMs: I32 = 10000,
   idleMs: I32 = 30000
-): Server {
+): Server<Config> {
   if (handshakeMs < 1) { throw `serveDtls: handshakeMs must be at least 1, not ${handshakeMs}`; }
   if (idleMs < 1) { throw `serveDtls: idleMs must be at least 1, not ${idleMs}`; }
   let listener = Udp.bind(host, port, true);
   let listeningPort = listener.port();
-  let acceptor = acceptEach<Socket, M>(fn(): Socket { Dtls.accept(listener, config) },
-    fn(socket: Socket, inbox: Inbox<M>) {
+  let acceptor = acceptEach<Socket, M, Config>(Wait.udp(listener),
+    fn(current: ?Config): ?Socket { Dtls.acceptWithin(listener, current as Config, 0) },
+    fn(socket: Socket, _: ?Config, inbox: Inbox<M>) {
       if (Dtls.handshakeWithin(socket, handshakeMs)) {
         _runPeer(socket, service, inbox, idleMs);
       }
-    });
+    }, config);
   new Server(acceptor, listeningPort)
 };
 
@@ -122,6 +125,7 @@ export let dialDtls<P, M> = fn(
   ?idleMs: I32
 ): Process<M> {
   if (timeoutMs < 1) { throw `dialDtls: timeoutMs must be at least 1, not ${timeoutMs}`; }
+
   if ((idleMs != null) && ((idleMs as I32) < 1)) {
     throw `dialDtls: idleMs must be at least 1, not ${idleMs}`;
   }
