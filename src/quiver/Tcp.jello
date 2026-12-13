@@ -11,23 +11,28 @@ import std.net.Tls as Tls;
 import type { Config } from std.net.Tls;
 import std.net.Wait as Wait;
 import { Framer } from quiver.Framer;
-import type { Server, Service } from quiver.Sockets;
-import { Server, acceptEach, act, handleFrames } from quiver.Sockets;
+import type { Limit, Peer, Server, Service } from quiver.Sockets;
+import { Server, acceptEach, act, checkLimit, handleFrames, limiterFor } from quiver.Sockets;
 
 /** Runs one connection, on either end, in the process that owns its stream: opens its session,
  * then reads until it closes, handling every whole frame in a read before the next read, and each
  * message as it comes.
  * @param connection  the connected, and when TLS secured, stream
  * @param service  how the connection is framed, decoded and handled
- * @param inbox  this process's inbox */
-let _runConnection<P, M> = fn(connection: Stream, service: Service<P, M>, inbox: Inbox<M>) {
-  let session = service.open({
+ * @param inbox  this process's inbox
+ * @param limit  the request limit the peer's packets are held to, or null for none */
+let _runConnection<P, M> = fn(
+  connection: Stream, service: Service<P, M>, inbox: Inbox<M>, ?limit: Limit<P>
+) {
+  let peer: Peer = {
     host: connection.peerHost(),
     port: connection.peerPort(),
     localHost: connection.localHost(),
     localPort: connection.localPort(),
-  }, Process.self(inbox));
+  };
+  let session = service.open(peer, Process.self(inbox));
   let framer = new Framer(service.frame);
+  let limiter = limiterFor(limit);
   let send = fn(data: Bytes) { connection.write(data); };
   let open = true;
 
@@ -38,7 +43,7 @@ let _runConnection<P, M> = fn(connection: Stream, service: Service<P, M>, inbox:
           open = false;
         } else {
           framer.push(chunk);
-          open = handleFrames(framer, service, session, send);
+          open = handleFrames(framer, service, session, send, peer.host, limiter);
         }
       },
       Message(value) => { open = act(session.message(value), send); },
@@ -61,19 +66,24 @@ let _runConnection<P, M> = fn(connection: Stream, service: Service<P, M>, inbox:
  * @param tls  the TLS configuration to secure each connection with, or null for plain TCP
  * @param handshakeMs  how long a TLS handshake may take before its connection is closed; 10 s when
  *   null
+ * @param limit  the request limit each connection's packets are held to, or null for none; it
+ *   counts each connection apart, so it bounds an IP only per connection
  * @return the running server
- * @throws Bytes saying why if the listener cannot be made */
+ * @throws Bytes saying what is wrong if `limit` is invalid, as `checkLimit` says, or why the
+ *   listener cannot be made */
 export let serveTcp<P, M> = fn(
-  host: Bytes, port: I32, service: Service<P, M>, ?tls: Config, ?handshakeMs: I32
+  host: Bytes, port: I32, service: Service<P, M>, ?tls: Config, ?handshakeMs: I32, ?limit: Limit<P>
 ): Server<Config> {
-  let limit = handshakeMs ?? 10000;
+  checkLimit("serveTcp", limit);
+  let handshakeLimit = handshakeMs ?? 10000;
   let listener = Tcp.listen(host, port);
   let listeningPort = listener.port();
   let acceptor = acceptEach<Stream, M, Config>(Wait.listener(listener),
     fn(_: ?Config): ?Stream { listener.acceptWithin(0) },
     fn(stream: Stream, config: ?Config, inbox: Inbox<M>) {
-      let secured = tls == null ? stream : Tls.secureServerWithin(stream, config as Config, limit);
-      if (secured != null) { _runConnection(secured as Stream, service, inbox); }
+      let secured = tls == null ? stream
+        : Tls.secureServerWithin(stream, config as Config, handshakeLimit);
+      if (secured != null) { _runConnection(secured as Stream, service, inbox, limit); }
     }, tls);
   new Server(acceptor, listeningPort)
 };

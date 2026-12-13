@@ -8,7 +8,7 @@ import std.net.Dtls as Dtls;
 import std.net.Udp as Udp;
 import type { Socket } from std.net.Udp;
 import { lengthPrefixed, whole } from quiver.Framer;
-import type { Service, Session, Peer } from quiver.Sockets;
+import type { Limit, Service, Session, Peer } from quiver.Sockets;
 import { Action } from quiver.Sockets;
 import { dialDtls, serveDtls } from quiver.Dtls;
 
@@ -131,19 +131,20 @@ let testIdle = fn(t: Test) {
 let testMessagesKeepSessionOpen = fn(t: Test) {
   let notes = new Inbox<Note>();
   let server = serveDtls(
-    "localhost", 0, noting(Process.self(notes)), Dtls.server(cert, key), 10000, 100
+    "localhost", 0, noting(Process.self(notes)), Dtls.server(cert, key), 10000, 300
   );
   let client = connect(server.port());
   let session = match (notes.receive()) { Opened(_, process) => process };
   let i = 0;
 
   while (i < 10) {
-    Process.sleep(40);
+    Process.sleep(100);
     T.equal(t, session.send("tick"), true);
     T.equal(t, reply(client), "tick");
     i++;
   }
   T.equal(t, reply(client), "");
+  T.isTrue(t, session.joinWithin(1000) != null);
   T.equal(t, session.send("late"), false);
   client.close();
   server.stop();
@@ -191,6 +192,28 @@ let testStop = fn(t: Test) {
   T.equal(t, b.receive(64).data, "");
   a.close();
   b.close();
+};
+
+/** Frames past a session's request budget are dropped and the session stays open, while frames
+ * the limit does not count still come back. */
+let testLimit = fn(t: Test) {
+  let limit: Limit<Bytes> = {
+    window: 1000000000,
+    max: 2,
+    counts: fn(packet: Bytes): Bool { packet == "\x00\x01r" },
+  };
+  let notes = new Inbox<Note>();
+  let service = noting(Process.self(notes));
+  let server = serveDtls("localhost", 0, service, Dtls.server(cert, key), 10000, 30000, limit);
+  let client = connect(server.port());
+  client.send("\x00\x01r\x00\x01r\x00\x01r\x00\x01m");
+  T.equal(t, reply(client), "\x00\x01r");
+  T.equal(t, reply(client), "\x00\x01r");
+  T.equal(t, reply(client), "\x00\x01m");
+  client.send("\x00\x01r");
+  T.equal(t, client.receiveWithin(64, 100), null);
+  client.close();
+  server.stop();
 };
 
 let testBadIdle = fn(t: Test) {
@@ -276,4 +299,11 @@ let testBadLimits = fn(t: Test) {
     dialDtls("localhost", 1, client, Dtls.client(cert), 100, 0);
     null
   });
+  let bad: Limit<Bytes> = { window: 0, max: 1, counts: fn(_: Bytes): Bool { true } };
+
+  let why = try {
+    serveDtls("localhost", 0, echo, Dtls.server(cert, key), 10000, 30000, bad).stop();
+    ""
+  } catch (e) { e as Bytes };
+  T.equal(t, why, "serveDtls: limit.window must be at least 1, not 0");
 };

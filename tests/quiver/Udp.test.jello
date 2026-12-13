@@ -7,7 +7,7 @@ import type { Inbox, Process } from std.concurrent.Process;
 import std.net.Udp as Udp;
 import type { Socket } from std.net.Udp;
 import { lengthPrefixed, whole } from quiver.Framer;
-import type { Peer, Service, Session } from quiver.Sockets;
+import type { Limit, Peer, Server, Service, Session } from quiver.Sockets;
 import { Action } from quiver.Sockets;
 import { serveUdp } from quiver.Udp;
 
@@ -50,9 +50,10 @@ let opened = fn(notes: Inbox<Note>, port: I32): ?Process<Bytes> {
 
 /** Gives the next datagram's bytes.
  * @param socket  the client
- * @return them, or null when none comes within a second */
-let reply = fn(socket: Socket): ?Bytes {
-  match (socket.receiveWithin(64, 1000)) {
+ * @param ms  how long to wait
+ * @return them, or null when none comes within `ms` */
+let reply = fn(socket: Socket, ms: I32 = 1000): ?Bytes {
+  match (socket.receiveWithin(64, ms)) {
     null => null,
     datagram => datagram.data,
   }
@@ -62,10 +63,11 @@ let reply = fn(socket: Socket): ?Bytes {
  * @param socket  the client
  * @param port  the server's port
  * @param data  the datagram
- * @return the reply's bytes, or null when none comes within a second */
-let ask = fn(socket: Socket, port: I32, data: Bytes): ?Bytes {
+ * @param ms  how long to wait for the reply
+ * @return the reply's bytes, or null when none comes within `ms` */
+let ask = fn(socket: Socket, port: I32, data: Bytes, ms: I32 = 1000): ?Bytes {
   socket.sendToHost(data, "127.0.0.1", port);
-  reply(socket)
+  reply(socket, ms)
 };
 
 let testUdp = fn(t: Test) {
@@ -164,14 +166,14 @@ let testSweepUnderTraffic = fn(t: Test) {
  * to its peer must, and is swept once the messages stop. */
 let testMessagesKeepSessionOpen = fn(t: Test) {
   let notes = new Inbox<Note>();
-  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole), 1, 100);
+  let server = serveUdp("127.0.0.1", 0, echo(Process.self(notes), whole), 1, 300);
   let client = Udp.bind("127.0.0.1", 0);
   T.equal(t, ask(client, server.port(), "hello"), "hello");
   let session = opened(notes, client.port()) as Process<Bytes>;
   let i = 0;
 
   while (i < 10) {
-    Process.sleep(40);
+    Process.sleep(100);
     T.equal(t, session.send("tick"), true);
     T.equal(t, reply(client), "tick");
     i++;
@@ -222,6 +224,116 @@ let testMaxSessions = fn(t: Test) {
   first.close();
   second.close();
   server.stop();
+};
+
+/** A limit that counts the frames holding one text.
+ * @param window  the window's width in milliseconds
+ * @param max  the most counted frames one IP may send in a window
+ * @param counted  the text of the frames it counts
+ * @return the limit */
+let requests = fn(window: I32, max: I32, counted: Bytes = "request"): Limit<Bytes> {
+  { window: window, max: max, counts: fn(packet: Bytes): Bool { packet == counted } }
+};
+
+/// A window long enough that no test runs across the end of one.
+let LONG = 1000000000;
+
+/** Starts an echo server under a limit.
+ * @param frame  how datagrams are framed
+ * @param limit  the limit
+ * @return the server */
+let limited = fn(frame: (Bytes) -> I32, limit: Limit<Bytes>): Server<I32> {
+  let notes = new Inbox<Note>();
+  serveUdp("127.0.0.1", 0, echo(Process.self(notes), frame), 1, 30000, 10000, limit)
+};
+
+/** Sends a datagram a number of times and counts the replies.
+ * @param socket  the client
+ * @param port  the server's port
+ * @param data  the datagram
+ * @param times  how many times to send it
+ * @return how many replies came, each within 200 ms of its datagram */
+let answered = fn(socket: Socket, port: I32, data: Bytes, times: I32): I32 {
+  let replies = 0;
+  let sent = 0;
+
+  while (sent < times) {
+    if (ask(socket, port, data, 200) != null) { replies++; }
+    sent++;
+  }
+  replies
+};
+
+/// Media the limit does not count is never throttled, even once the requests are spent.
+let testLimitSparesMedia = fn(t: Test) {
+  let server = limited(whole, requests(LONG, 10));
+  let client = Udp.bind("127.0.0.1", 0);
+  T.equal(t, answered(client, server.port(), "media", 50), 50);
+  T.equal(t, answered(client, server.port(), "request", 11), 10);
+  T.equal(t, answered(client, server.port(), "media", 10), 10);
+  client.close();
+  server.stop();
+};
+
+/// Of twice an IP's budget of requests, exactly the budget is answered, whichever port sends them.
+let testLimitThrottlesRequests = fn(t: Test) {
+  let server = limited(whole, requests(LONG, 10));
+  let first = Udp.bind("127.0.0.1", 0);
+  let second = Udp.bind("127.0.0.1", 0);
+  T.equal(t, answered(first, server.port(), "request", 5), 5);
+  T.equal(t, answered(second, server.port(), "request", 15), 5);
+  first.close();
+  second.close();
+  server.stop();
+};
+
+/// Each frame in a datagram counts, and those past the budget are dropped.
+let testLimitCountsFrames = fn(t: Test) {
+  let server = limited(lengthPrefixed(), requests(LONG, 2, "\x00\x01r"));
+  let client = Udp.bind("127.0.0.1", 0);
+  client.sendToHost("\x00\x01r\x00\x01r\x00\x01r\x00\x01m", "127.0.0.1", server.port());
+  T.equal(t, reply(client), "\x00\x01r");
+  T.equal(t, reply(client), "\x00\x01r");
+  T.equal(t, reply(client), "\x00\x01m");
+  T.equal(t, reply(client, 100), null);
+  client.close();
+  server.stop();
+};
+
+/// An IP's budget comes back with the next window.
+let testLimitWindow = fn(t: Test) {
+  let server = limited(whole, requests(500, 1));
+  let client = Udp.bind("127.0.0.1", 0);
+  // Starts at the beginning of a window, so the first two requests share one.
+  Process.sleep((500 - Process.now() % 500) as I32);
+  T.equal(t, answered(client, server.port(), "request", 2), 1);
+  Process.sleep(500);
+  T.equal(t, answered(client, server.port(), "request", 1), 1);
+  client.close();
+  server.stop();
+};
+
+/// An empty datagram is a frame the limit can count.
+let testLimitEmptyDatagram = fn(t: Test) {
+  let server = limited(whole, requests(LONG, 1, ""));
+  let client = Udp.bind("127.0.0.1", 0);
+  T.equal(t, answered(client, server.port(), "", 2), 1);
+  client.close();
+  server.stop();
+};
+
+let testBadLimit = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let service = echo(Process.self(notes), whole);
+
+  let thrown = fn(limit: Limit<Bytes>): Bytes {
+    try {
+      serveUdp("127.0.0.1", 0, service, 1, 30000, 10000, limit).stop();
+      ""
+    } catch (e) { e as Bytes }
+  };
+  T.equal(t, thrown(requests(0, 1)), "serveUdp: limit.window must be at least 1, not 0");
+  T.equal(t, thrown(requests(1000, 0)), "serveUdp: limit.max must be at least 1, not 0");
 };
 
 /// An empty datagram is a whole frame, and comes back empty.

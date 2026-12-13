@@ -12,8 +12,8 @@ import std.net.Udp as Udp;
 import type { Socket } from std.net.Udp;
 import std.net.Wait as Wait;
 import { Framer } from quiver.Framer;
-import type { Server, Service } from quiver.Sockets;
-import { Server, acceptEach, act, handleFrames } from quiver.Sockets;
+import type { Limit, Peer, Server, Service } from quiver.Sockets;
+import { Server, acceptEach, act, checkLimit, handleFrames, limiterFor } from quiver.Sockets;
 
 /** Runs one session, on either end, in the process that owns its socket: opens it, then receives
  * until it ends, handling every whole frame in a record, in order, and each message as it comes. A
@@ -22,16 +22,21 @@ import { Server, acceptEach, act, handleFrames } from quiver.Sockets;
  * @param service  how the peer's records are framed, decoded and handled
  * @param inbox  this process's inbox
  * @param idleMs  how long the session may go without a record from the peer or a message before it
- *   ends; no limit when null */
-let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>, ?idleMs: I32) {
-  let session = service.open({
+ *   ends; no limit when null
+ * @param limit  the request limit the peer's packets are held to, or null for none */
+let _runPeer<P, M> = fn(
+  socket: Socket, service: Service<P, M>, inbox: Inbox<M>, ?idleMs: I32, ?limit: Limit<P>
+) {
+  let peer: Peer = {
     host: socket.peerHost(),
     port: socket.peerPort(),
     localHost: socket.localHost(),
     localPort: socket.port(),
-  }, Process.self(inbox));
+  };
+  let session = service.open(peer, Process.self(inbox));
   // DTLS has no empty record to send, so an empty reply sends nothing.
   let send = fn(data: Bytes) { if (data.len() > 0) { socket.send(data); } };
+  let limiter = limiterFor(limit);
   let heard = Process.now();
   let open = true;
 
@@ -39,7 +44,7 @@ let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>,
     // -1 waits as long as it takes; once a limit has passed, the session ends unread.
     let wait = match (idleMs) {
       null => -1 as I64,
-      limit => (limit as I64) - (Process.now() - heard),
+      ms => (ms as I64) - (Process.now() - heard),
     };
 
     match (idleMs != null && wait <= 0 ? null : socket.receiveOrWithin(inbox, 65536, wait as I32)) {
@@ -52,7 +57,7 @@ let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>,
         } else {
           let framer = new Framer(service.frame);
           framer.push(record.data);
-          open = handleFrames(framer, service, session, send);
+          open = handleFrames(framer, service, session, send, peer.host, limiter);
         }
       },
       Unreachable(_) => {},
@@ -83,22 +88,25 @@ let _runPeer<P, M> = fn(socket: Socket, service: Service<P, M>, inbox: Inbox<M>,
  * @param handshakeMs  how long a client's handshake may take before its socket is closed
  * @param idleMs  how long a session may go without a record from its client or a message before
  *   it ends
+ * @param limit  the request limit each session's packets are held to, or null for none; it
+ *   counts each session apart, so it bounds an IP only per session
  * @return the running server
- * @throws Bytes saying what is wrong if `handshakeMs` or `idleMs` is less than 1, or the listener
- *   cannot be bound, as on Windows */
+ * @throws Bytes saying what is wrong if `handshakeMs` or `idleMs` is less than 1, if `limit` is
+ *   invalid, as `checkLimit` says, or if the listener cannot be bound, as on Windows */
 export let serveDtls<P, M> = fn(
   host: Bytes, port: I32, service: Service<P, M>, config: Config, handshakeMs: I32 = 10000,
-  idleMs: I32 = 30000
+  idleMs: I32 = 30000, ?limit: Limit<P>
 ): Server<Config> {
   if (handshakeMs < 1) { throw `serveDtls: handshakeMs must be at least 1, not ${handshakeMs}`; }
   if (idleMs < 1) { throw `serveDtls: idleMs must be at least 1, not ${idleMs}`; }
+  checkLimit("serveDtls", limit);
   let listener = Udp.bind(host, port, true);
   let listeningPort = listener.port();
   let acceptor = acceptEach<Socket, M, Config>(Wait.udp(listener),
     fn(current: ?Config): ?Socket { Dtls.acceptWithin(listener, current as Config, 0) },
     fn(socket: Socket, _: ?Config, inbox: Inbox<M>) {
       if (Dtls.handshakeWithin(socket, handshakeMs)) {
-        _runPeer(socket, service, inbox, idleMs);
+        _runPeer(socket, service, inbox, idleMs, limit);
       }
     }, config);
   new Server(acceptor, listeningPort)

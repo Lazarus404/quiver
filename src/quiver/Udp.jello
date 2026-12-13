@@ -10,8 +10,8 @@ import type { HashMap } from std.core.HashMap;
 import std.net.Udp as Udp;
 import type { Address, Socket } from std.net.Udp;
 import { Framer, whole } from quiver.Framer;
-import type { Peer, Server, Service, Session } from quiver.Sockets;
-import { Server, act, handleFrames } from quiver.Sockets;
+import type { Limit, Limiter, Peer, Server, Service, Session } from quiver.Sockets;
+import { Server, act, checkLimit, handleFrames, handlePacket, limiterFor } from quiver.Sockets;
 
 /** A message for one peer's session, as its forwarder hands it to the reader; an enum, since an
  * inbox carries only checked types. */
@@ -25,6 +25,8 @@ typedef _Entry<P, M> = {
   let session: Session<P, M>;
   /// The process that forwards the session's messages to the reader.
   let forwarder: Process<M>;
+  /// The peer's numeric host, which the reader's limiter counts its packets against.
+  let host: Bytes;
   /** When the peer last sent a datagram or the session was last handed a message, as
    * `Process.now` gives it. */
   let seen: I64;
@@ -59,12 +61,13 @@ let _end<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, address: Address) 
  * @param id  the id a session made for this datagram takes
  * @param maxSessions  the most sessions the reader keeps; a new peer's datagram is dropped once
  *   it has that many
+ * @param limiter  the reader's request limiter, or null for none
  * @return whether the peer's session stays open
  * @throws whatever the framer or a handler throws */
 let _datagram<P, M> = fn(
   socket: Socket, service: Service<P, M>, sessions: HashMap<Address, _Entry<P, M>>,
   address: Address, data: Bytes, scope: Scope, reader: Process<_Routed<M>>, now: I64, id: I32,
-  maxSessions: I32
+  maxSessions: I32, ?limiter: Limiter<P>
 ): Bool {
   let known = sessions.get(address);
   if ((known == null) && (sessions.size() >= maxSessions)) { return true; }
@@ -85,7 +88,13 @@ let _datagram<P, M> = fn(
         forwarder.stop();
         throw e;
       };
-      let made: _Entry<P, M> = { id: id, session: session, forwarder: forwarder, seen: now };
+      let made: _Entry<P, M> = {
+        id: id,
+        session: session,
+        forwarder: forwarder,
+        host: peer.host,
+        seen: now,
+      };
       sessions.set(address, made);
       made
     },
@@ -98,11 +107,11 @@ let _datagram<P, M> = fn(
 
   // A framer gives no frame of no bytes, but an empty datagram is a whole one.
   if ((data.len() == 0) && (service.frame == whole)) {
-    return act(entry.session.packet(service.decode(data)), send);
+    return handlePacket(service.decode(data), entry.session, send, entry.host, limiter);
   }
   let framer = new Framer(service.frame);
   framer.push(data);
-  handleFrames(framer, service, entry.session, send)
+  handleFrames(framer, service, entry.session, send, entry.host, limiter)
 };
 
 /** Ends every session that has heard nothing from its peer and been handed no message for IDLE_MS.
@@ -128,16 +137,18 @@ let _sweep<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, now: I64, idleMs
  * @param service  the service
  * @param idleMs  how long a session may stay idle before it ends
  * @param maxSessions  the most sessions this reader keeps
- * @param inbox  this process's inbox, where forwarders hand over messages */
+ * @param inbox  this process's inbox, where forwarders hand over messages
+ * @param limit  the request limit each peer's packets are held to, or null for none */
 let _serveReader<P, M> = fn(
-  socket: Socket, service: Service<P, M>, idleMs: I32, maxSessions: I32,
-  inbox: Inbox<_Routed<M>>
+  socket: Socket, service: Service<P, M>, idleMs: I32, maxSessions: I32, inbox: Inbox<_Routed<M>>,
+  ?limit: Limit<P>
 ) {
   let reader = Process.self(inbox);
   Process.scoped(fn(scope: Scope) {
     let sessions = new HashMap<Address, _Entry<P, M>>();
     let swept = Process.now();
     let datagrams = 0;
+    let limiter = limiterFor(limit);
 
     while (true) {
       // A failed receive is waited out rather than ending the reader and its sessions.
@@ -157,7 +168,7 @@ let _serveReader<P, M> = fn(
           let open = try {
             _datagram(
               socket, service, sessions, address, datagram.data, scope, reader, now, datagrams,
-              maxSessions
+              maxSessions, limiter
             )
           } catch (_) { false };
           open ? null : address
@@ -196,16 +207,18 @@ let _serveReader<P, M> = fn(
  *   it ends
  * @param maxSessions  the most sessions each reader keeps; a datagram from a new peer is dropped
  *   while its reader has that many
+ * @param limit  the request limit each IP's packets are held to on each reader, or null for none
  * @return the running server
- * @throws Bytes saying what is wrong if `readers`, `idleMs` or `maxSessions` is less than 1, or a
- *   socket cannot be bound */
+ * @throws Bytes saying what is wrong if `readers`, `idleMs` or `maxSessions` is less than 1, if
+ *   `limit` is invalid, as `checkLimit` says, or if a socket cannot be bound */
 export let serveUdp<P, M> = fn(
   host: Bytes, port: I32, service: Service<P, M>, readers: I32 = 1, idleMs: I32 = 30000,
-  maxSessions: I32 = 10000
+  maxSessions: I32 = 10000, ?limit: Limit<P>
 ): Server<I32> {
   if (readers < 1) { throw `serveUdp: readers must be at least 1, not ${readers}`; }
   if (idleMs < 1) { throw `serveUdp: idleMs must be at least 1, not ${idleMs}`; }
   if (maxSessions < 1) { throw `serveUdp: maxSessions must be at least 1, not ${maxSessions}`; }
+  checkLimit("serveUdp", limit);
   let sockets = [Udp.bind(host, port, readers > 1)];
   let listeningPort = sockets[0].port();
 
@@ -219,7 +232,7 @@ export let serveUdp<P, M> = fn(
     Process.scoped(fn(scope: Scope) {
       for (socket in sockets) {
         Process.spawnIn<_Routed<M>>(scope, fn(mail: Inbox<_Routed<M>>) {
-          _serveReader(socket, service, idleMs, maxSessions, mail);
+          _serveReader(socket, service, idleMs, maxSessions, mail, limit);
         });
       }
       // It has nothing to reconfigure, so it waits out what it is sent until it is stopped.
