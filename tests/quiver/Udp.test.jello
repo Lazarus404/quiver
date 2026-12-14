@@ -11,8 +11,11 @@ import type { Limit, Peer, Server, Service, Session } from quiver.Sockets;
 import { Action } from quiver.Sockets;
 import { serveUdp } from quiver.Udp;
 
-/// A session opened for the peer on a port, with the process that reaches it.
-enum Note { Opened(port: I32, process: Process<Bytes>); }
+/// A session opened for a peer, with the process that reaches it.
+enum Note { Opened(peer: Peer, process: Process<Bytes>); }
+
+/// The loopback address every test's server and clients use, as a Peer gives it.
+let _LOOPBACK = Bytes.fromHex("7f000001");
 
 /** An echo service that tells the test of each session it opens. "close" closes the session, a
  * frame holding "boom" makes its handler throw, and a message is sent on to the peer.
@@ -24,7 +27,7 @@ let echo = fn(main: Process<Note>, frame: (Bytes) -> I32): Service<Bytes, Bytes>
     frame: frame,
     decode: fn(raw: Bytes): Bytes { raw },
     open: fn(peer: Peer, process: Process<Bytes>): Session<Bytes, Bytes> {
-      main.send(Note.Opened(peer.port, process));
+      main.send(Note.Opened(peer, process));
       {
         packet: fn(raw: Bytes): Action {
           if (raw.indexOf("boom") >= 0) { throw "boom"; }
@@ -36,7 +39,8 @@ let echo = fn(main: Process<Note>, frame: (Bytes) -> I32): Service<Bytes, Bytes>
   }
 };
 
-/** Waits for the next session opened, which should be a peer's.
+/** Waits for the next session opened, which should be a peer's on the loopback address, reaching
+ * the server there.
  * @param notes  the test's inbox
  * @param port  the peer's port
  * @return the process that reaches its session, or null when none opens within a second or the
@@ -44,7 +48,10 @@ let echo = fn(main: Process<Note>, frame: (Bytes) -> I32): Service<Bytes, Bytes>
 let opened = fn(notes: Inbox<Note>, port: I32): ?Process<Bytes> {
   match (notes.receiveWithin(1000)) {
     null => null,
-    Opened(peer, process) => peer == port ? process : null,
+    Opened(peer, process) => {
+      let ours = (peer.port == port) && (peer.ip == _LOOPBACK) && (peer.localIp == _LOOPBACK);
+      ours ? process : null
+    },
   }
 };
 
@@ -199,9 +206,9 @@ let testReaders = fn(t: Test) {
   }
   let sessions = 0;
 
-  while (let Opened(port, _) = notes.receiveWithin(100)) {
+  while (let Opened(peer, _) = notes.receiveWithin(100)) {
     for (client in clients) {
-      if (client.port() == port) { sessions++; }
+      if (client.port() == peer.port) { sessions++; }
     }
   }
   T.equal(t, sessions, 8);

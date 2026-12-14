@@ -28,9 +28,9 @@ let _runPeer<P, M> = fn(
   socket: Socket, service: Service<P, M>, inbox: Inbox<M>, ?idleMs: I32, ?limit: Limit<P>
 ) {
   let peer: Peer = {
-    host: socket.peerHost(),
+    ip: socket.peerIp(),
     port: socket.peerPort(),
-    localHost: socket.localHost(),
+    localIp: socket.localIp(),
     localPort: socket.port(),
   };
   let session = service.open(peer, Process.self(inbox));
@@ -57,7 +57,7 @@ let _runPeer<P, M> = fn(
         } else {
           let framer = new Framer(service.frame);
           framer.push(record.data);
-          open = handleFrames(framer, service, session, send, peer.host, limiter);
+          open = handleFrames(framer, service, session, send, peer.ip, limiter);
         }
       },
       Unreachable(_) => {},

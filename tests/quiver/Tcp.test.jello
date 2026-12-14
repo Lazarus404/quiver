@@ -13,7 +13,7 @@ import { Action } from quiver.Sockets;
 import { dial, serveTcp } from quiver.Tcp;
 
 /// What a test's sessions tell the test.
-enum Note { Opened(process: Process<Bytes>); }
+enum Note { Opened(peer: Peer, process: Process<Bytes>); }
 
 /// A self-signed certificate for localhost, and its key.
 let cert = "-----BEGIN CERTIFICATE-----\nMIIDCTCCAfGgAwIBAgIUXqSHNn1/LPS8R86KPQsk3E/9Ct8wDQYJKoZIhvcNAQEL\nBQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDcxOTE5MjAwOFoXDTM2MDcx\nNjE5MjAwOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF\nAAOCAQ8AMIIBCgKCAQEA2HqJDvd4nPC3p17CdwVPmHRwUmVoh/lHVZH9zPhvEViD\nNA0DJaBPQ5nZy5u6I1C4C61UpkPQyMhvG4YFlPSTP7RrlPT9/TjtPo8K0E2UyUI0\nH/0zRsQr/OfLKUNhGgm0zXRk7mL+ME5JoXqvcTIvQbIfvXuocv1vQjISz0Ekuiv7\n0MkLJ0P3+KAEY/GBnFWF5R4L3gfHJmurtKJLUh320mgOG7gmUKkhHQXWI1aml+KG\nbDLisjGNl7wx1SBZ+jPRwfCsXF+EXeG31unaBvHQastECJxlxI0aiogzx2tkDWZf\nTGYxYROby9QbWvqlwEQira1/fEl5nt5oXBf79EVivQIDAQABo1MwUTAdBgNVHQ4E\nFgQUi4C9RMKIq5wOaVhwnHgnHGm4e+AwHwYDVR0jBBgwFoAUi4C9RMKIq5wOaVhw\nnHgnHGm4e+AwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEAJMRv\ntVH8VU/FD2HtFeX5leHtEnyMkuche8u0Jr2HIa3stMqUxo/307Tt0Fg80vMKruNj\ngFbPzhOEnWlgqBKOM/xOx+uXcoImaxFTyC8EE/zxW1Ius8vX8+cTkilhL0QZbIJP\nOsm4MXCBdqbygoM3qFCRHSKUzVIMRKJ6bfbyvqqVdImBlJNRI1QCRD8Nib8Raxqb\nOntcrqGd4lMnTVxkJigHj8Nv3WQh6ysKsuVmGPYbzO5DII2c3anvNXnc1eKuGY5u\n++FyMM0GMeoSgDqGFgtPkl+7yYUiErxDAkVGHWvbr/DvvFpjA7CJqVTBeIrkqcqY\ndDFYVlqzwyXHoUVdhA==\n-----END CERTIFICATE-----\n";
@@ -45,8 +45,8 @@ let testTcp = fn(t: Test) {
   let service: Service<Bytes, Bytes> = {
     frame: lengthPrefixed(),
     decode: fn(raw: Bytes): Bytes { raw },
-    open: fn(_: Peer, process: Process<Bytes>): Session<Bytes, Bytes> {
-      main.send(Note.Opened(process));
+    open: fn(peer: Peer, process: Process<Bytes>): Session<Bytes, Bytes> {
+      main.send(Note.Opened(peer, process));
       {
         packet: fn(raw: Bytes): Action { raw == "\x00\x01x" ? Action.Close : Action.Reply(raw) },
         message: fn(value: Bytes): Action { Action.Reply(value) },
@@ -55,7 +55,13 @@ let testTcp = fn(t: Test) {
   };
   let server = serveTcp("127.0.0.1", 0, service);
   let client = Tcp.connect("127.0.0.1", server.port());
-  let connection = match (notes.receive()) { Opened(process) => process };
+  let connection = match (notes.receive()) {
+    Opened(peer, process) => {
+      T.equal(t, (peer.ip, peer.port), (client.localIp(), client.localPort()));
+      T.equal(t, (peer.localIp, peer.localPort), (client.peerIp(), server.port()));
+      process
+    },
+  };
   client.write("\x00\x01a\x00\x01b");
   T.equal(t, readAll(client, 6), "\x00\x01a\x00\x01b");
   connection.send("tick");
@@ -65,7 +71,7 @@ let testTcp = fn(t: Test) {
   client.close();
 
   let stopped = Tcp.connect("127.0.0.1", server.port());
-  match (notes.receive()) { Opened(_) => null };
+  match (notes.receive()) { Opened(_, _) => null };
   T.equal(t, server.stop(), true);
   T.equal(t, stopped.read(64), "");
   stopped.close();

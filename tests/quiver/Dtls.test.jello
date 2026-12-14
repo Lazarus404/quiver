@@ -72,6 +72,8 @@ let testDtls = fn(t: Test) {
     Opened(peer, process) => {
       T.equal(t, peer.port, client.port());
       T.equal(t, peer.localPort, server.port());
+      T.equal(t, (peer.ip, peer.localIp), (client.localIp(), client.peerIp()));
+      T.isTrue(t, peer.ip.len() == 4 || peer.ip.len() == 16);
       process
     },
   };

@@ -25,8 +25,8 @@ typedef _Entry<P, M> = {
   let session: Session<P, M>;
   /// The process that forwards the session's messages to the reader.
   let forwarder: Process<M>;
-  /// The peer's numeric host, which the reader's limiter counts its packets against.
-  let host: Bytes;
+  /// The peer's address bytes, which the reader's limiter counts its packets against.
+  let ip: Bytes;
   /** When the peer last sent a datagram or the session was last handed a message, as
    * `Process.now` gives it. */
   let seen: I64;
@@ -51,6 +51,7 @@ let _end<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, address: Address) 
  * frame in the datagram, in order. A partial frame left at the end is dropped, since a frame
  * never spans datagrams.
  * @param socket  the reader's socket
+ * @param local  the socket's own endpoint, as each new peer's `localIp` and `localPort`
  * @param service  the service
  * @param sessions  the reader's sessions
  * @param address  the peer that sent it
@@ -65,8 +66,8 @@ let _end<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, address: Address) 
  * @return whether the peer's session stays open
  * @throws whatever the framer or a handler throws */
 let _datagram<P, M> = fn(
-  socket: Socket, service: Service<P, M>, sessions: HashMap<Address, _Entry<P, M>>,
-  address: Address, data: Bytes, scope: Scope, reader: Process<_Routed<M>>, now: I64, id: I32,
+  socket: Socket, local: Tuple<Bytes, I32>, service: Service<P, M>,
+  sessions: HashMap<Address, _Entry<P, M>>, address: Address, data: Bytes, scope: Scope, reader: Process<_Routed<M>>, now: I64, id: I32,
   maxSessions: I32, ?limiter: Limiter<P>
 ): Bool {
   let known = sessions.get(address);
@@ -77,12 +78,7 @@ let _datagram<P, M> = fn(
       let forwarder = Process.spawnIn<M>(scope, fn(mail: Inbox<M>) {
         while (true) { reader.send(_Routed.ToPeer(address, id, mail.receive())); }
       });
-      let peer: Peer = {
-        host: Udp.hostOf(address),
-        port: Udp.portOf(address),
-        localHost: socket.localHost(),
-        localPort: socket.port(),
-      };
+      let peer: Peer = { ip: Udp.ipOf(address), port: Udp.portOf(address), localIp: local.0, localPort: local.1 };
 
       let session = try { service.open(peer, forwarder) } catch (e) {
         forwarder.stop();
@@ -92,7 +88,7 @@ let _datagram<P, M> = fn(
         id: id,
         session: session,
         forwarder: forwarder,
-        host: peer.host,
+        ip: peer.ip,
         seen: now,
       };
       sessions.set(address, made);
@@ -107,11 +103,11 @@ let _datagram<P, M> = fn(
 
   // A framer gives no frame of no bytes, but an empty datagram is a whole one.
   if ((data.len() == 0) && (service.frame == whole)) {
-    return handlePacket(service.decode(data), entry.session, send, entry.host, limiter);
+    return handlePacket(service.decode(data), entry.session, send, entry.ip, limiter);
   }
   let framer = new Framer(service.frame);
   framer.push(data);
-  handleFrames(framer, service, entry.session, send, entry.host, limiter)
+  handleFrames(framer, service, entry.session, send, entry.ip, limiter)
 };
 
 /** Ends every session that has heard nothing from its peer and been handed no message for IDLE_MS.
@@ -149,6 +145,8 @@ let _serveReader<P, M> = fn(
     let swept = Process.now();
     let datagrams = 0;
     let limiter = limiterFor(limit);
+    // The socket's own endpoint, which never changes while it is open.
+    let local = (socket.localIp(), socket.port());
 
     while (true) {
       // A failed receive is waited out rather than ending the reader and its sessions.
@@ -167,7 +165,7 @@ let _serveReader<P, M> = fn(
 
           let open = try {
             _datagram(
-              socket, service, sessions, address, datagram.data, scope, reader, now, datagrams,
+              socket, local, service, sessions, address, datagram.data, scope, reader, now, datagrams,
               maxSessions, limiter
             )
           } catch (_) { false };

@@ -21,7 +21,7 @@ let decode = fn(raw: Bytes): Packet {
 
 let testService = fn(t: Test) {
   let inbox = new Inbox<Bytes>();
-  let peer: Peer = { host: "127.0.0.1", port: 3478, localHost: "127.0.0.1", localPort: 5000 };
+  let peer: Peer = { ip: "\x7f\x00\x00\x01", port: 3478, localIp: "\x7f\x00\x00\x01", localPort: 5000 };
   let service: Service<Packet, Bytes> = {
     frame: lengthPrefixed(1, true),
     decode: decode,

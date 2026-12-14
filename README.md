@@ -10,7 +10,7 @@ A `quiver.Sockets.Service<P, M>` is what a server or client does with each conne
 
 - `frame` finds the frames in the stream (see Framing).
 - `decode` turns a frame into a packet `P`. It is total: it never throws, so a malformed packet is a case of `P`, such as jello-packet's `HeaderResult`, and the session decides what it means.
-- `open(peer, process)` opens the connection's `Session<P, M>`, given the `Peer` (`host`, `port`, `localHost`, `localPort`) and the handle of the process the session runs in. Any process can send that handle an `M`.
+- `open(peer, process)` opens the connection's `Session<P, M>`, given the `Peer` (`ip`, `port`, `localIp`, `localPort`, the addresses as the bytes `std.net.Ip` parses and formats) and the handle of the process the session runs in. Any process can send that handle an `M`.
 
 `quiver.Sockets.acceptEach(source, accept, start, ?config)` is the acceptor the stream and DTLS servers share: a process that waits on `source`, calls `accept` for each connection, starts it with `start` in a process of its own, in a scope that ends with the acceptor, and waits out a failed accept rather than ending. Each configuration sent to it is given to `accept` and `start` for the connections it takes from then on. A server over another transport can use it too.
 

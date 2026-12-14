@@ -16,14 +16,15 @@ import type { Frame, Framer } from quiver.Framer;
  * send a `Reply` of `data` to the peer first, or `Close` the connection. */
 export enum Action { Continue; Reply(data: Bytes); Close; }
 
-/// The remote and local endpoints of a connection.
+/** The remote and local endpoints of a connection. Addresses are the bytes `std.net.Ip` parses and
+ * formats: four for IPv4, sixteen for IPv6. */
 export typedef Peer = {
-  /// The peer's numeric host.
-  let host: Bytes;
+  /// The peer's address.
+  let ip: Bytes;
   /// The peer's port.
   let port: I32;
-  /// The numeric host of this end.
-  let localHost: Bytes;
+  /// The address of this end.
+  let localIp: Bytes;
   /// The port of this end.
   let localPort: I32;
 };
@@ -85,7 +86,7 @@ export typedef Limiter<P> = {
   let limit: Limit<P>;
   /// The index of the current window.
   let window: I64;
-  /// The counted packets each IP has sent in the current window.
+  /// The counted packets each IP, by its address bytes, has sent in the current window.
   let sent: HashMap<Bytes, I32>;
 };
 
@@ -99,10 +100,10 @@ export prototype Limiter<P> {
   };
 
   /** Whether a packet from an IP is handled, counting it when the limit counts it.
-   * @param host  the IP
+   * @param ip  the IP's address bytes
    * @param packet  the packet
    * @return false when the limit counts it and the IP has spent its budget for this window */
-  allows(host: Bytes, packet: P): Bool {
+  allows(ip: Bytes, packet: P): Bool {
     if (!this.limit.counts(packet)) { return true; }
     let window = Process.now() / this.limit.window as I64;
 
@@ -110,9 +111,9 @@ export prototype Limiter<P> {
       this.window = window;
       this.sent.clear();
     }
-    let sent = this.sent.get(host) ?? 0;
+    let sent = this.sent.get(ip) ?? 0;
     if (sent >= this.limit.max) { return false; }
-    this.sent.set(host, sent + 1);
+    this.sent.set(ip, sent + 1);
     true
   };
 };
@@ -148,14 +149,14 @@ export let act = fn(action: Action, send: (Bytes) -> Void): Bool {
  * @param packet  the packet
  * @param session  the connection's session
  * @param send  sends a reply to the peer
- * @param host  the peer's IP, which the limiter counts the packet against
+ * @param ip  the peer's address bytes, which the limiter counts the packet against
  * @param limiter  the limiter, or null to handle every packet
  * @return whether the connection stays open, as it does when the packet is dropped
  * @throws whatever the handler throws */
 export let handlePacket<P, M> = fn(
-  packet: P, session: Session<P, M>, send: (Bytes) -> Void, host: Bytes, ?limiter: Limiter<P>
+  packet: P, session: Session<P, M>, send: (Bytes) -> Void, ip: Bytes, ?limiter: Limiter<P>
 ): Bool {
-  ((limiter == null) || limiter.allows(host, packet)) ? act(session.packet(packet), send) : true
+  ((limiter == null) || limiter.allows(ip, packet)) ? act(session.packet(packet), send) : true
 };
 
 /** Hands each whole frame a framer holds, decoded, to a session's packet handler, in order, until
@@ -166,19 +167,19 @@ export let handlePacket<P, M> = fn(
  * @param service  how a frame is decoded
  * @param session  the connection's session
  * @param send  sends a reply to the peer
- * @param host  the peer's IP, which the limiter counts packets against
+ * @param ip  the peer's address bytes, which the limiter counts packets against
  * @param limiter  the limiter, or null to handle every packet
  * @return whether the connection stays open
  * @throws whatever the framer or a handler throws */
 export let handleFrames<P, M> = fn(
   framer: Framer, service: Service<P, M>, session: Session<P, M>, send: (Bytes) -> Void,
-  host: Bytes, ?limiter: Limiter<P>
+  ip: Bytes, ?limiter: Limiter<P>
 ): Bool {
   let open = true;
   let raw = framer.next();
 
   while (open && (raw != null)) {
-    open = handlePacket(service.decode(raw as Bytes), session, send, host, limiter);
+    open = handlePacket(service.decode(raw as Bytes), session, send, ip, limiter);
     raw = open ? framer.next() : null;
   }
   open

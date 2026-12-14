@@ -25,9 +25,9 @@ let _runConnection<P, M> = fn(
   connection: Stream, service: Service<P, M>, inbox: Inbox<M>, ?limit: Limit<P>
 ) {
   let peer: Peer = {
-    host: connection.peerHost(),
+    ip: connection.peerIp(),
     port: connection.peerPort(),
-    localHost: connection.localHost(),
+    localIp: connection.localIp(),
     localPort: connection.localPort(),
   };
   let session = service.open(peer, Process.self(inbox));
@@ -43,7 +43,7 @@ let _runConnection<P, M> = fn(
           open = false;
         } else {
           framer.push(chunk);
-          open = handleFrames(framer, service, session, send, peer.host, limiter);
+          open = handleFrames(framer, service, session, send, peer.ip, limiter);
         }
       },
       Message(value) => { open = act(session.message(value), send); },
