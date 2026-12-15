@@ -11,7 +11,7 @@ import std.net.Udp as Udp;
 import type { Address, Socket } from std.net.Udp;
 import { Framer, whole } from quiver.Framer;
 import type { Limit, Limiter, Peer, Server, Service, Session } from quiver.Sockets;
-import { Server, act, checkLimit, handleFrames, handlePacket, limiterFor } from quiver.Sockets;
+import { Server, act, checkLimit, closeSession, handleFrames, handlePacket, holdsOpen, limiterFor } from quiver.Sockets;
 
 /** A message for one peer's session, as its forwarder hands it to the reader; an enum, since an
  * inbox carries only checked types. */
@@ -35,7 +35,8 @@ typedef _Entry<P, M> = {
 /// How long a reader waits after a failed receive before it tries again.
 let _RETRY_MS = 100;
 
-/** Ends a peer's session: forgets it and stops its forwarder. Does nothing when it has none.
+/** Ends a peer's session: forgets it, stops its forwarder and runs its close hook. Does nothing
+ * when it has none.
  * @param sessions  the reader's sessions
  * @param address  the peer */
 let _end<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, address: Address) {
@@ -44,6 +45,7 @@ let _end<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, address: Address) 
   if (entry != null) {
     entry.forwarder.stop();
     sessions.remove(address);
+    closeSession(entry.session);
   }
 };
 
@@ -110,7 +112,8 @@ let _datagram<P, M> = fn(
   handleFrames(framer, service, entry.session, send, entry.ip, limiter)
 };
 
-/** Ends every session that has heard nothing from its peer and been handed no message for IDLE_MS.
+/** Ends every session that has heard nothing from its peer and been handed no message for IDLE_MS,
+ * unless it holds itself open.
  * @param sessions  the reader's sessions
  * @param now  the time, as `Process.now` gives it
  * @param idleMs  how long a session may stay idle */
@@ -118,7 +121,10 @@ let _sweep<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, now: I64, idleMs
   let stale = Array.new<Address>(0);
 
   for (address, entry in sessions) {
-    if (now - entry.seen >= idleMs as I64) { stale.push(address); }
+    if (now - entry.seen >= idleMs as I64) {
+      // A session that holds itself open is asked again once another limit has passed.
+      if (holdsOpen(entry.session)) { entry.seen = now; } else { stale.push(address); }
+    }
   }
   for (address in stale) { _end(sessions, address); }
 };
@@ -131,7 +137,7 @@ let _sweep<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, now: I64, idleMs
  * sessions are swept at least every IDLE_MS, busy or not.
  * @param socket  the socket, which this process owns
  * @param service  the service
- * @param idleMs  how long a session may stay idle before it ends
+ * @param idleMs  how long a session may stay idle before it ends, unless it holds itself open
  * @param maxSessions  the most sessions this reader keeps
  * @param inbox  this process's inbox, where forwarders hand over messages
  * @param limit  the request limit each peer's packets are held to, or null for none */
@@ -142,6 +148,10 @@ let _serveReader<P, M> = fn(
   let reader = Process.self(inbox);
   Process.scoped(fn(scope: Scope) {
     let sessions = new HashMap<Address, _Entry<P, M>>();
+    // A reader stopped with the server still ends each session it holds.
+    Process.onExit(fn() {
+      for (address, entry in sessions) { closeSession(entry.session); }
+    });
     let swept = Process.now();
     let datagrams = 0;
     let limiter = limiterFor(limit);
@@ -202,7 +212,7 @@ let _serveReader<P, M> = fn(
  * @param service  how each datagram is framed, decoded and handled
  * @param readers  how many sockets serve the port
  * @param idleMs  how long a session may go without a datagram from its peer or a message before
- *   it ends
+ *   it ends, unless it holds itself open
  * @param maxSessions  the most sessions each reader keeps; a datagram from a new peer is dropped
  *   while its reader has that many
  * @param limit  the request limit each IP's packets are held to on each reader, or null for none

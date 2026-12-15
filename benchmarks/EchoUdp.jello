@@ -16,7 +16,7 @@ let message = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 let service: Service<Bytes, Bytes> = {
   frame: whole, decode: fn(raw: Bytes): Bytes { raw },
   open: fn(_: Peer, _: Process<Bytes>): Session<Bytes, Bytes> {
-    { packet: fn(raw: Bytes): Action { Action.Reply(raw) }, message: fn(_: Bytes): Action { Action.Continue } }
+    { packet: fn(raw: Bytes): Action { Action.Reply(raw) }, message: fn(_: Bytes): Action { Action.Continue }, close: null, holds: null }
   },
 };
 

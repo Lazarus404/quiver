@@ -1,0 +1,47 @@
+package quiver;
+
+/* What the transport tests share: the notes their sessions send the test, and a service whose
+ * sessions say when they open and close. */
+
+import type { Inbox, Process } from std.concurrent.Process;
+import type { Peer, Service, Session } from quiver.Sockets;
+import { Action } from quiver.Sockets;
+
+/* A session opened for a peer, with the process that reaches it, or one closed, by its peer's
+ * port. */
+export enum Note { Opened(peer: Peer, process: Process<Bytes>); Closed(port: I32); }
+
+/** A service whose sessions tell the test they opened and, by their peer's port, that they
+ * closed. "close" closes a session and "boom" makes its handler throw; each holds itself open
+ * when HELD says so.
+ * @param main  the test's process
+ * @param frame  how the stream is framed
+ * @param held  what each session's `holds` answers
+ * @return the service */
+export let tracked = fn(main: Process<Note>, frame: (Bytes) -> I32, held: Bool): Service<Bytes, Bytes> {
+  {
+    frame: frame,
+    decode: fn(raw: Bytes): Bytes { raw },
+    open: fn(peer: Peer, process: Process<Bytes>): Session<Bytes, Bytes> {
+      main.send(Note.Opened(peer, process));
+      {
+        packet: fn(raw: Bytes): Action {
+          if (raw.indexOf("boom") >= 0) { throw "boom"; }
+          raw.indexOf("close") >= 0 ? Action.Close : Action.Reply(raw)
+        },
+        message: fn(value: Bytes): Action { Action.Reply(value) },
+        close: fn() { main.send(Note.Closed(peer.port)); },
+        holds: fn(): Bool { held },
+      }
+    },
+  }
+};
+
+/** Waits for the next session to close, passing over those that open.
+ * @param notes  the test's inbox
+ * @return its peer's port, or null when none closes within two seconds */
+export let closed = fn(notes: Inbox<Note>): ?I32 {
+  let note = notes.receiveWithin(2000);
+  while (let Opened(_, _) = note) { note = notes.receiveWithin(2000); }
+  match (note) { Closed(port) => port, _ => null }
+};

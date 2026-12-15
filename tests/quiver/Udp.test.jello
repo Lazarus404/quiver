@@ -10,9 +10,7 @@ import { lengthPrefixed, whole } from quiver.Framer;
 import type { Limit, Peer, Server, Service, Session } from quiver.Sockets;
 import { Action } from quiver.Sockets;
 import { serveUdp } from quiver.Udp;
-
-/// A session opened for a peer, with the process that reaches it.
-enum Note { Opened(peer: Peer, process: Process<Bytes>); }
+import { closed, Note, tracked } from quiver.Tracked;
 
 /// The loopback address every test's server and clients use, as a Peer gives it.
 let _LOOPBACK = Bytes.fromHex("7f000001");
@@ -34,6 +32,8 @@ let echo = fn(main: Process<Note>, frame: (Bytes) -> I32): Service<Bytes, Bytes>
           raw == "close" ? Action.Close : Action.Reply(raw)
         },
         message: fn(value: Bytes): Action { Action.Reply(value) },
+        close: null,
+        holds: null,
       }
     },
   }
@@ -52,6 +52,7 @@ let opened = fn(notes: Inbox<Note>, port: I32): ?Process<Bytes> {
       let ours = (peer.port == port) && (peer.ip == _LOOPBACK) && (peer.localIp == _LOOPBACK);
       ours ? process : null
     },
+    Closed(_) => null,
   }
 };
 
@@ -365,5 +366,40 @@ let testStop = fn(t: Test) {
   T.equal(t, session.send("late"), false);
   client.sendToHost("again", "127.0.0.1", server.port());
   T.equal(t, client.receiveWithin(64, 100), null);
+  client.close();
+};
+
+/* / A session's close hook runs however it ends: its handler closes or throws, it idles, or the
+ * server stops. */
+let testCloseHook = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, tracked(Process.self(notes), whole, false), 1, 200);
+  let a = Udp.bind("127.0.0.1", 0);
+  let b = Udp.bind("127.0.0.1", 0);
+  a.sendToHost("close", "127.0.0.1", server.port());
+  T.equal(t, closed(notes), a.port());
+  b.sendToHost("boom", "127.0.0.1", server.port());
+  T.equal(t, closed(notes), b.port());
+  T.equal(t, ask(a, server.port(), "idle"), "idle");
+  T.equal(t, closed(notes), a.port());
+  T.equal(t, ask(b, server.port(), "last"), "last");
+  T.equal(t, server.stop(), true);
+  T.equal(t, closed(notes), b.port());
+  a.close();
+  b.close();
+};
+
+/// A session that holds itself open outlasts the idle limit, and still ends with the server.
+let testHolds = fn(t: Test) {
+  let notes = new Inbox<Note>();
+  let server = serveUdp("127.0.0.1", 0, tracked(Process.self(notes), whole, true), 1, 100);
+  let client = Udp.bind("127.0.0.1", 0);
+  T.equal(t, ask(client, server.port(), "hi"), "hi");
+  T.isTrue(t, opened(notes, client.port()) != null);
+  T.equal(t, notes.receiveWithin(500), null);
+  T.equal(t, ask(client, server.port(), "still"), "still");
+  T.equal(t, notes.receiveWithin(100), null);
+  T.equal(t, server.stop(), true);
+  T.equal(t, closed(notes), client.port());
   client.close();
 };

@@ -12,7 +12,7 @@ import type { Config } from std.net.Tls;
 import std.net.Wait as Wait;
 import { Framer } from quiver.Framer;
 import type { Limit, Peer, Server, Service } from quiver.Sockets;
-import { Server, acceptEach, act, checkLimit, handleFrames, limiterFor } from quiver.Sockets;
+import { Server, acceptEach, act, checkLimit, closeSession, handleFrames, limiterFor } from quiver.Sockets;
 
 /** Runs one connection, on either end, in the process that owns its stream: opens its session,
  * then reads until it closes, handling every whole frame in a read before the next read, and each
@@ -31,6 +31,7 @@ let _runConnection<P, M> = fn(
     localPort: connection.localPort(),
   };
   let session = service.open(peer, Process.self(inbox));
+  Process.onExit(fn() { closeSession(session); });
   let framer = new Framer(service.frame);
   let limiter = limiterFor(limit);
   let send = fn(data: Bytes) { connection.write(data); };

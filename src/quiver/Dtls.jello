@@ -13,7 +13,7 @@ import type { Socket } from std.net.Udp;
 import std.net.Wait as Wait;
 import { Framer } from quiver.Framer;
 import type { Limit, Peer, Server, Service } from quiver.Sockets;
-import { Server, acceptEach, act, checkLimit, handleFrames, limiterFor } from quiver.Sockets;
+import { Server, acceptEach, act, checkLimit, closeSession, handleFrames, holdsOpen, limiterFor } from quiver.Sockets;
 
 /** Runs one session, on either end, in the process that owns its socket: opens it, then receives
  * until it ends, handling every whole frame in a record, in order, and each message as it comes. A
@@ -22,7 +22,7 @@ import { Server, acceptEach, act, checkLimit, handleFrames, limiterFor } from qu
  * @param service  how the peer's records are framed, decoded and handled
  * @param inbox  this process's inbox
  * @param idleMs  how long the session may go without a record from the peer or a message before it
- *   ends; no limit when null
+ *   ends, unless it holds itself open; no limit when null
  * @param limit  the request limit the peer's packets are held to, or null for none */
 let _runPeer<P, M> = fn(
   socket: Socket, service: Service<P, M>, inbox: Inbox<M>, ?idleMs: I32, ?limit: Limit<P>
@@ -34,6 +34,7 @@ let _runPeer<P, M> = fn(
     localPort: socket.port(),
   };
   let session = service.open(peer, Process.self(inbox));
+  Process.onExit(fn() { closeSession(session); });
   // DTLS has no empty record to send, so an empty reply sends nothing.
   let send = fn(data: Bytes) { if (data.len() > 0) { socket.send(data); } };
   let limiter = limiterFor(limit);
@@ -41,14 +42,16 @@ let _runPeer<P, M> = fn(
   let open = true;
 
   while (open) {
-    // -1 waits as long as it takes; once a limit has passed, the session ends unread.
+    // -1 waits as long as it takes; once a limit has passed, the session ends unless it holds.
     let wait = match (idleMs) {
       null => -1 as I64,
       ms => (ms as I64) - (Process.now() - heard),
     };
 
     match (idleMs != null && wait <= 0 ? null : socket.receiveOrWithin(inbox, 65536, wait as I32)) {
-      null => { open = false; },
+      null => {
+        if (holdsOpen(session)) { heard = Process.now(); } else { open = false; }
+      },
       Datagram(record) => {
         heard = Process.now();
 
@@ -87,7 +90,7 @@ let _runPeer<P, M> = fn(
  * @param config  the DTLS server configuration
  * @param handshakeMs  how long a client's handshake may take before its socket is closed
  * @param idleMs  how long a session may go without a record from its client or a message before
- *   it ends
+ *   it ends, unless it holds itself open
  * @param limit  the request limit each session's packets are held to, or null for none; it
  *   counts each session apart, so it bounds an IP only per session
  * @return the running server
@@ -124,7 +127,7 @@ export let serveDtls<P, M> = fn(
  * @param config  the DTLS client configuration
  * @param timeoutMs  how long the handshake may take
  * @param idleMs  how long the session may go without a record from the server or a message before
- *   it ends; no limit when null
+ *   it ends, unless it holds itself open; no limit when null
  * @return the session's process
  * @throws Bytes saying why if it cannot connect or handshake, or the time passes, or what is wrong
  *   if `timeoutMs` or `idleMs` is less than 1 */

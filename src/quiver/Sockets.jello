@@ -37,6 +37,16 @@ export typedef Session<P, M> = {
   let packet: (P) -> Action;
   /// Handles each message another process sends the connection.
   let message: (M) -> Action;
+  /** Runs once when the session ends, however it does: its peer closes or goes quiet, a handler
+   * asks to `Close` or throws, or the server stops. It runs where the handlers do, the connection's
+   * process or, for UDP, its reader's, after the last handler, and what it throws is ignored. When
+   * the server stops it runs as an exit cleanup, so it must not wait, and a UDP reader's sessions
+   * share one cleanup's budget. Null when there is nothing to do. */
+  let close: Null<() -> Void>;
+  /** Whether the session stays open though it has been idle for the idle limit, asked each time
+   * the limit passes, as while it holds something its peer refreshes less often. Null for never,
+   * and what it throws counts as no. */
+  let holds: Null<() -> Bool>;
 };
 
 /** What a socket service does with each connection: frames its stream, decodes each frame, and
@@ -125,6 +135,29 @@ export let limiterFor<P> = fn(?limit: Limit<P>): ?Limiter<P> {
   match (limit) {
     null => null,
     given => new Limiter(given),
+  }
+};
+
+/** Runs a session's close hook, when it has one, ignoring what it throws.
+ * @tparam P  the decoded packet
+ * @tparam M  the messages the connection's process receives
+ * @param session  the session that has ended */
+export let closeSession<P, M> = fn(session: Session<P, M>) {
+  match (session.close) {
+    null => null,
+    run => try { run() } catch (_) { null },
+  };
+};
+
+/** Whether an idle session stays open, as its `holds` says.
+ * @tparam P  the decoded packet
+ * @tparam M  the messages the connection's process receives
+ * @param session  the idle session
+ * @return false when it has no `holds`, or that throws */
+export let holdsOpen<P, M> = fn(session: Session<P, M>): Bool {
+  match (session.holds) {
+    null => false,
+    check => try { check() } catch (_) { false },
   }
 };
 
