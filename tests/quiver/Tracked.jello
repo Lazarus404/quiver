@@ -32,6 +32,7 @@ export let tracked = fn(main: Process<Note>, frame: (Bytes) -> I32, held: Bool):
         message: fn(value: Bytes): Action { Action.Reply(value) },
         close: fn() { main.send(Note.Closed(peer.port)); },
         holds: fn(): Bool { held },
+        arrived: null,
       }
     },
   }

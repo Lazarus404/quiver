@@ -7,7 +7,7 @@ import type { Inbox, Process } from std.concurrent.Process;
 import std.net.Udp as Udp;
 import type { Socket } from std.net.Udp;
 import { lengthPrefixed, whole } from quiver.Framer;
-import type { Limit, Peer, Server, Service, Session } from quiver.Sockets;
+import type { Arrival, Limit, Peer, Server, Service, Session } from quiver.Sockets;
 import { Action } from quiver.Sockets;
 import { serveUdp } from quiver.Udp;
 import { closed, Note, tracked } from quiver.Tracked;
@@ -34,6 +34,7 @@ let echo = fn(main: Process<Note>, frame: (Bytes) -> I32): Service<Bytes, Bytes>
         message: fn(value: Bytes): Action { Action.Reply(value) },
         close: null,
         holds: null,
+        arrived: null,
       }
     },
   }
@@ -93,6 +94,42 @@ let testUdp = fn(t: Test) {
   T.isTrue(t, opened(notes, client.port()) != null);
   client.close();
   T.equal(t, server.stop(), true);
+};
+
+/// What a session was told, as the test's inbox carries it.
+enum _Seen { Arrived(ttl: I32, tos: I32); }
+
+/// A session is told its sender's TTL and TOS before each datagram's packets are handled.
+let testArrived = fn(t: Test) {
+  let seen = new Inbox<_Seen>();
+  let main = Process.self(seen);
+  let service: Service<Bytes, Bytes> = {
+    frame: whole,
+    decode: fn(raw: Bytes): Bytes { raw },
+    open: fn(peer: Peer, process: Process<Bytes>): Session<Bytes, Bytes> {
+      {
+        packet: fn(raw: Bytes): Action { Action.Reply(raw) },
+        message: fn(_: Bytes): Action { Action.Continue },
+        close: null,
+        holds: null,
+        arrived: fn(arrival: Arrival) { main.send(_Seen.Arrived(arrival.ttl, arrival.tos)); },
+      }
+    },
+  };
+  let server = serveUdp("127.0.0.1", 0, service);
+  let client = Udp.bind("127.0.0.1", 0);
+  T.isTrue(t, client.hopLimit(21));
+  T.isTrue(t, client.trafficClass(0x28));
+  T.equal(t, ask(client, server.port(), "one"), "one");
+  let first = seen.receiveWithin(1000) as _Seen;
+  T.equal(t, first, _Seen.Arrived(21, 0x28));
+  // A later datagram of the same session is reported too.
+  T.isTrue(t, client.hopLimit(22));
+  T.equal(t, ask(client, server.port(), "two"), "two");
+  let second = seen.receiveWithin(1000) as _Seen;
+  T.equal(t, second, _Seen.Arrived(22, 0x28));
+  client.close();
+  server.stop();
 };
 
 /// A message for one peer's session reaches that peer alone.

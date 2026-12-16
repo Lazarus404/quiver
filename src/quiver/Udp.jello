@@ -8,7 +8,7 @@ import std.concurrent.Process as Process;
 import type { Inbox, Process, Scope } from std.concurrent.Process;
 import type { HashMap } from std.core.HashMap;
 import std.net.Udp as Udp;
-import type { Address, Socket } from std.net.Udp;
+import type { Address, Datagram, Socket } from std.net.Udp;
 import { Framer, whole } from quiver.Framer;
 import type { Limit, Limiter, Peer, Server, Service, Session } from quiver.Sockets;
 import { Server, act, checkLimit, closeSession, handleFrames, handlePacket, holdsOpen, limiterFor } from quiver.Sockets;
@@ -57,7 +57,7 @@ let _end<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, address: Address) 
  * @param service  the service
  * @param sessions  the reader's sessions
  * @param address  the peer that sent it
- * @param data  the datagram's bytes
+ * @param datagram  the datagram
  * @param scope  the reader's scope, for a new session's forwarder
  * @param reader  the reader's process, to which forwarders hand messages
  * @param now  the time, as `Process.now` gives it
@@ -69,7 +69,7 @@ let _end<P, M> = fn(sessions: HashMap<Address, _Entry<P, M>>, address: Address) 
  * @throws whatever the framer or a handler throws */
 let _datagram<P, M> = fn(
   socket: Socket, local: Tuple<Bytes, I32>, service: Service<P, M>,
-  sessions: HashMap<Address, _Entry<P, M>>, address: Address, data: Bytes, scope: Scope, reader: Process<_Routed<M>>, now: I64, id: I32,
+  sessions: HashMap<Address, _Entry<P, M>>, address: Address, datagram: Datagram, scope: Scope, reader: Process<_Routed<M>>, now: I64, id: I32,
   maxSessions: I32, ?limiter: Limiter<P>
 ): Bool {
   let known = sessions.get(address);
@@ -102,6 +102,12 @@ let _datagram<P, M> = fn(
     },
   };
   let send = fn(reply: Bytes) { socket.sendTo(reply, address); };
+  let data = datagram.data;
+
+  match (entry.session.arrived) {
+    null => null,
+    tell => tell({ ttl: datagram.ttl, tos: datagram.tos }),
+  };
 
   // A framer gives no frame of no bytes, but an empty datagram is a whole one.
   if ((data.len() == 0) && (service.frame == whole)) {
@@ -175,7 +181,7 @@ let _serveReader<P, M> = fn(
 
           let open = try {
             _datagram(
-              socket, local, service, sessions, address, datagram.data, scope, reader, now, datagrams,
+              socket, local, service, sessions, address, datagram, scope, reader, now, datagrams,
               maxSessions, limiter
             )
           } catch (_) { false };
@@ -236,6 +242,8 @@ export let serveUdp<P, M> = fn(
     for (socket in sockets) { socket.close(); }
     throw e;
   };
+  // A platform that cannot report them gives sessions -1.
+  for (socket in sockets) { socket.reportHeaders(true); }
   let server = Process.spawn<I32>(fn(inbox: Inbox<I32>) {
     Process.scoped(fn(scope: Scope) {
       for (socket in sockets) {

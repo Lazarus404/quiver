@@ -38,6 +38,7 @@ let testService = fn(t: Test) {
         message: fn(text: Bytes): Action { Action.Reply(text) },
         close: null,
         holds: null,
+        arrived: null,
       }
     },
   };

@@ -19,7 +19,7 @@ let fixed: Frame = fn(buffered: Bytes): I32 { buffered.len() >= 64 ? 64 : 0 };
 let service: Service<Bytes, Bytes> = {
   frame: fixed, decode: fn(raw: Bytes): Bytes { raw },
   open: fn(_: Peer, _: Process<Bytes>): Session<Bytes, Bytes> {
-    { packet: fn(raw: Bytes): Action { Action.Reply(raw) }, message: fn(_: Bytes): Action { Action.Continue }, close: null, holds: null }
+    { packet: fn(raw: Bytes): Action { Action.Reply(raw) }, message: fn(_: Bytes): Action { Action.Continue }, close: null, holds: null, arrived: null }
   },
 };
 

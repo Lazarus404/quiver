@@ -50,6 +50,7 @@ let testTcp = fn(t: Test) {
         message: fn(value: Bytes): Action { Action.Reply(value) },
         close: null,
         holds: null,
+        arrived: null,
       }
     },
   };
@@ -89,6 +90,7 @@ let echo: Service<Bytes, Bytes> = {
       message: fn(_: Bytes): Action { Action.Continue },
       close: null,
       holds: null,
+      arrived: null,
     }
   },
 };
@@ -213,6 +215,7 @@ let forwarding = fn(main: Process<Bytes>): Service<Bytes, Bytes> {
         message: fn(value: Bytes): Action { value == "bye" ? Action.Close : Action.Reply(value) },
         close: null,
         holds: null,
+        arrived: null,
       }
     },
   }

@@ -29,6 +29,15 @@ export typedef Peer = {
   let localPort: I32;
 };
 
+/** The headers a UDP datagram arrived with.
+ *
+ * `ttl` is the IPv4 TTL or IPv6 hop limit and `tos` the IPv4 TOS or IPv6 traffic class, each -1
+ * where the platform gives none. */
+export typedef Arrival = {
+  let ttl: I32;
+  let tos: I32;
+};
+
 /** A connection's handlers, made by `Service.open` in the connection's own process.
  * @tparam P  the decoded packet
  * @tparam M  the messages the connection's process receives */
@@ -47,6 +56,9 @@ export typedef Session<P, M> = {
    * the limit passes, as while it holds something its peer refreshes less often. Null for never,
    * and what it throws counts as no. */
   let holds: Null<() -> Bool>;
+  /** Told what each plain UDP datagram arrived with, before `packet` handles the frames it
+   * carried; never called on a stream or a DTLS connection. Null for no interest. */
+  let arrived: Null<(Arrival) -> Void>;
 };
 
 /** What a socket service does with each connection: frames its stream, decodes each frame, and

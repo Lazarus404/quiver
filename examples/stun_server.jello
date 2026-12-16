@@ -42,6 +42,7 @@ let binding: Service<HeaderResult, Bytes> = {
       message: fn(_: Bytes): Action { Action.Continue },
       close: null,
       holds: null,
+      arrived: null,
     }
   },
 };

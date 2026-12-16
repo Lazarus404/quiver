@@ -16,7 +16,7 @@ A `quiver.Sockets.Service<P, M>` is what a server or client does with each conne
 
 A session's `packet` handler gets each packet in the order the peer sent them, and its `message` handler each `M` sent to the session. Each returns an `Action`: `Continue`, `Reply(data)` to send `data` to the peer first, or `Close`.
 
-A session's `close`, when it has one, runs once when the session ends, however it does: its peer closes or goes idle, a handler asks to `Close` or throws, or the server stops. It runs where the handlers do, the connection's process or, for UDP, its reader's, after the last handler, and what it throws is ignored. When the server stops it runs as an exit cleanup, so it must not wait, and the sessions of one UDP reader share that cleanup's budget of 100,000 reductions. A session's `holds`, when it has one, is asked each time the session has been idle for its server's idle limit, and while it answers true the session stays open, as a TURN session does while its allocation lives. Either may be `null`.
+A session's `close`, when it has one, runs once when the session ends, however it does: its peer closes or goes idle, a handler asks to `Close` or throws, or the server stops. It runs where the handlers do, the connection's process or, for UDP, its reader's, after the last handler, and what it throws is ignored. When the server stops it runs as an exit cleanup, so it must not wait, and the sessions of one UDP reader share that cleanup's budget of 100,000 reductions. A session's `holds`, when it has one, is asked each time the session has been idle for its server's idle limit, and while it answers true the session stays open, as a TURN session does while its allocation lives. A session's `arrived`, when it has one, is told each plain UDP datagram's `Arrival`, its `ttl` (IPv4 TTL or IPv6 hop limit) and `tos` (IPv4 TOS or IPv6 traffic class), each -1 where the platform gives none, before the datagram's packets are handled; a stream or DTLS connection never calls it. Each may be `null`.
 
 ```jello
 import type { Process } from std.concurrent.Process;
@@ -35,6 +35,7 @@ let echo: Service<Bytes, Bytes> = {
       message: fn(_: Bytes): Action { Action.Close },
       close: null,
       holds: null,
+      arrived: null,
     }
   },
 };
